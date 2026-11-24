@@ -286,6 +286,35 @@ class Mamba3Torch(nn.Module):
                           compile_scan=self.compile_scan)
         return self.out_proj(y.reshape(batch, length, self.d_inner))
 
+    def cpu_kernel(self):
+        if not _CPU_KERNEL:
+            return None
+        from .mamba3_cpu import load_kernel
+        return load_kernel(self.d_state, self.headdim)
+
+    def forward_kernel(self, kernel, u, out, *, reverse=False, accumulate=False):
+        """Run the C kernel over ``u`` (or over reversed ``u``, writing back in input order) into ``out``.
+
+        Reversal happens per tile, in cache, instead of flipping whole sequences.
+        """
+        from .mamba3_cpu import KernelState
+        batch, length, _ = u.shape
+        tile = self.chunk_size * self.scan_group_size(batch, u.device)
+        state = KernelState(self, batch)
+        for start in range(0, length, tile):
+            owned = min(tile, length - start)
+            if reverse:
+                low = length - start - owned
+                part = u[:, max(0, low - 1):length - start].flip(1)
+            else:
+                low, part = start, u[:, start:start + owned + 1]
+            y = self.out_proj(state.advance(kernel, state.project(part), owned))
+            if reverse:
+                y = y.flip(1)
+            target = out[:, low:low + owned]
+            target.add_(y) if accumulate else target.copy_(y)
+        return out
+
     def _forward_tiled(self, u):
         """CPU inference: run projection, scan and output projection tile by tile.
 
@@ -295,14 +324,9 @@ class Mamba3Torch(nn.Module):
         batch, length, _ = u.shape
         groups = self.scan_group_size(batch, u.device)
         tile = self.chunk_size * groups
-        if _CPU_KERNEL:
-            from .mamba3_cpu import KernelState, load_kernel
-            kernel = load_kernel(self.d_state, self.headdim)
-            if kernel is not None:
-                state = KernelState(self, batch)
-                return torch.cat([self.out_proj(state.advance(
-                    kernel, state.project(u[:, start:start + tile + 1]), min(tile, length - start)))
-                    for start in range(0, length, tile)], dim=1)
+        kernel = self.cpu_kernel()
+        if kernel is not None:
+            return self.forward_kernel(kernel, u, torch.empty_like(u))
         outputs, carry = [], None
         for start in range(0, length, tile):
             owned = min(tile, length - start)

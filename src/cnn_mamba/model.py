@@ -36,6 +36,11 @@ class BiMamba3Block(nn.Module):
         if self.fuse_directions:
             from .mamba3_native import fused_bidirectional
             return fused_bidirectional(self, x)
+        if x.device.type == "cpu" and not torch.is_grad_enabled() and self.backend == "torch":
+            kernel = self.fw.cpu_kernel()
+            if kernel is not None:
+                out = self.fw.forward_kernel(kernel, x, torch.empty_like(x))
+                return self.bw.forward_kernel(kernel, x, out, reverse=True, accumulate=True)
         return self.fw(x) + self.bw(x.flip(1)).flip(1)
 
 
@@ -67,6 +72,9 @@ class CNNBiMamba3Block(nn.Module):
     def forward(self, x):
         y = self.cnn_norm(x).transpose(1, 2)
         y = self.pointwise(F.gelu(self.depthwise(y))).transpose(1, 2)
+        if not torch.is_grad_enabled() and not self.training:  # fresh tensors: add in place
+            x = y.contiguous().add_(x)
+            return self.mamba(self.mamba_norm(x)).add_(x)
         x = x + self.cnn_drop(y)
         return x + self.mamba_drop(self.mamba(self.mamba_norm(x)))
 
