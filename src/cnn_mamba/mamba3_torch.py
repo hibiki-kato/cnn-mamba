@@ -281,7 +281,7 @@ class Mamba3Torch(nn.Module):
                 from .mamba3_cpu import siso_scan_recurrent, compiled_siso_scan_recurrent
                 scan = compiled_siso_scan_recurrent() if self.compile_scan else siso_scan_recurrent
                 y = scan(*values)
-                return self.out_proj(y.reshape(batch, length, self.d_inner))
-            y = siso_scan(*values, self.chunk_size, self.scan_group_size(batch, u.device),
-                          compile_scan=self.compile_scan)
+            else:
+                y = siso_scan(*values, self.chunk_size, self.scan_group_size(batch, u.device),
+                              compile_scan=self.compile_scan)
         return self.out_proj(y.reshape(batch, length, self.d_inner))
