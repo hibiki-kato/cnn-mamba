@@ -301,7 +301,7 @@ class Mamba3Torch(nn.Module):
             if kernel is not None:
                 state = KernelState(self, batch)
                 return torch.cat([self.out_proj(state.advance(
-                    kernel, self.in_proj(u[:, start:start + tile + 1]), min(tile, length - start)))
+                    kernel, state.project(u[:, start:start + tile + 1]), min(tile, length - start)))
                     for start in range(0, length, tile)], dim=1)
         outputs, carry = [], None
         for start in range(0, length, tile):

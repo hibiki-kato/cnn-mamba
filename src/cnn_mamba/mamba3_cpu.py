@@ -24,7 +24,7 @@ _FLAGS = ["-O3", "-march=native", "-mprefer-vector-width=512", "-fno-math-errno"
 @lru_cache(maxsize=None)
 def load_kernel(d_state, headdim):
     """Build and load the kernel for these dimensions; None if that is impossible."""
-    if d_state % 8:
+    if d_state % 8 or headdim % 16:
         return None
     compiler = os.environ.get("CC", "cc")
     flags = os.environ.get("CNN_MAMBA_CPU_CFLAGS")
@@ -60,14 +60,28 @@ class KernelState:
         self.constants = [x.detach().float().contiguous() for x in (
             layer.C_bias.reshape(heads, n), layer.B_bias.reshape(heads, n), layer.D.reshape(heads),
             layer.dt_bias.reshape(heads), layer.B_norm.weight, layer.C_norm.weight)]
-        self.layer, self.work = layer, None
+        self.layer, self.work, self.out, self.proj = layer, None, None, None
+
+    def project(self, u):
+        """in_proj into a reused buffer (plain FP32 Linear only), avoiding a fresh allocation per tile."""
+        layer, linear = self.layer, self.layer.in_proj
+        if type(linear) is not torch.nn.Linear or u.dtype != torch.float32 or torch.is_autocast_enabled("cpu"):
+            return linear(u)
+        if self.proj is None or self.proj.shape[:2] < u.shape[:2]:
+            self.proj = torch.empty(u.shape[0], u.shape[1], linear.out_features)
+        buffer = self.proj[:u.shape[0], :u.shape[1]]
+        for b in range(u.shape[0]):
+            torch.mm(u[b], linear.weight.t(), out=buffer[b])
+        return buffer
 
     def advance(self, kernel, proj, owned):
         """Consume ``owned`` projected tokens (plus one lookahead token if present)."""
         layer, proj = self.layer, proj.float().contiguous()
         batch, total, width = proj.shape
         heads, angles = layer.nheads, layer.num_rope_angles
-        out = torch.empty(batch, owned, layer.d_inner)
+        if self.out is None or self.out.shape[1] < owned:
+            self.out = torch.empty(batch, owned, layer.d_inner)
+        out = self.out[:, :owned]
         size = kernel.mamba3_work(owned, heads, angles)
         if self.work is None or self.work.numel() < size:
             self.work = torch.empty(size)

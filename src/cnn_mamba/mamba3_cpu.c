@@ -10,37 +10,79 @@
 #include <stdint.h>
 #include <string.h>
 
+#ifndef BLOCK
 #define BLOCK 8
+#endif
 #define TWO_PI 6.283185307179586476925286766559
 
-static void read_state(int m, float q[BLOCK][N], const float *restrict R, float y[BLOCK][P]) {
-  for (int n = 0; n < N; n += 8)
-    for (int b = 0; b < m; ++b) {
-      const float *restrict c = q[b] + n, *restrict r = R + n * P;
-      float *restrict out = y[b];
-#pragma GCC ivdep
-      for (int p = 0; p < P; ++p)
-        out[p] += c[0] * r[p] + c[1] * r[P + p] + c[2] * r[2 * P + p] + c[3] * r[3 * P + p] +
-                  c[4] * r[4 * P + p] + c[5] * r[5 * P + p] + c[6] * r[6 * P + p] + c[7] * r[7 * P + p];
-    }
+/* exp for |x| < 87 by the Cephes polynomial (relative error about 1e-7); inlines and vectorises,
+ * unlike a libm call per element. */
+static inline float fast_exp(float x) {
+  x = x < -87.0f ? -87.0f : (x > 87.0f ? 87.0f : x);
+  const float n = floorf(x * 1.44269504088896341f + 0.5f);
+  float r = x - n * 0.693359375f;
+  r -= n * -2.12194440e-4f;
+  float y = 1.9875691500e-4f;
+  y = y * r + 1.3981999507e-3f;
+  y = y * r + 8.3334519073e-3f;
+  y = y * r + 4.1665795894e-2f;
+  y = y * r + 1.6666665459e-1f;
+  y = y * r + 5.0000001201e-1f;
+  y = y * r * r + r + 1.0f;
+  union { int32_t i; float f; } scale = {((int32_t)n + 127) << 23};
+  return y * scale.f;
 }
 
+/* Portable vector extension (GCC and clang): explicit registers instead of relying on the
+ * auto-vectoriser, whose quality varies a lot between compiler versions. */
+#ifdef __AVX512F__
+#define VL 16
+#define ROWS 2 /* rows held in registers at once */
+#else
+#define VL 8
+#define ROWS 1
+#endif
+typedef float vf __attribute__((vector_size(VL * 4), aligned(4), may_alias));
+#define COLS (P / VL)
+#define VEC(x) (*(vf *)(x))
+#define CVEC(x) (*(const vf *)(x))
+
+/* y[b] += q[b] R for b < m (rows up to the next multiple of ROWS must be valid) */
+static void read_state(int m, float q[BLOCK][N], const float *restrict R, float y[BLOCK][P]) {
+  for (int b = 0; b < m; b += ROWS) {
+    vf acc[ROWS][COLS] = {{{0}}};
+    for (int n = 0; n < N; ++n)
+      for (int i = 0; i < ROWS; ++i) {
+        const float c = q[b + i][n];
+        for (int j = 0; j < COLS; ++j) acc[i][j] += c * CVEC(R + n * P + j * VL);
+      }
+    for (int i = 0; i < ROWS; ++i)
+      for (int j = 0; j < COLS; ++j) VEC(y[b + i] + j * VL) += acc[i][j];
+  }
+}
+
+/* R += sum_b k[b]' v[b] (all BLOCK rows; unused ones are zero) */
 static void update_state(float k[BLOCK][N], const float *const v[BLOCK], float *restrict R) {
-  const float *restrict v0 = v[0], *restrict v1 = v[1], *restrict v2 = v[2], *restrict v3 = v[3],
-              *restrict v4 = v[4], *restrict v5 = v[5], *restrict v6 = v[6], *restrict v7 = v[7];
-  for (int n = 0; n < N; ++n) {
-    float *restrict r = R + n * P;
-    const float k0 = k[0][n], k1 = k[1][n], k2 = k[2][n], k3 = k[3][n], k4 = k[4][n], k5 = k[5][n],
-                k6 = k[6][n], k7 = k[7][n];
-#pragma GCC ivdep
-    for (int p = 0; p < P; ++p)
-      r[p] += k0 * v0[p] + k1 * v1[p] + k2 * v2[p] + k3 * v3[p] + k4 * v4[p] + k5 * v5[p] + k6 * v6[p] + k7 * v7[p];
+  for (int n = 0; n < N; n += ROWS) {
+    vf r[ROWS][COLS];
+    for (int i = 0; i < ROWS; ++i)
+      for (int j = 0; j < COLS; ++j) r[i][j] = CVEC(R + (n + i) * P + j * VL);
+    for (int b = 0; b < BLOCK; ++b)
+      for (int j = 0; j < COLS; ++j) {
+        const vf x = CVEC(v[b] + j * VL);
+        for (int i = 0; i < ROWS; ++i) r[i][j] += k[b][n + i] * x;
+      }
+    for (int i = 0; i < ROWS; ++i)
+      for (int j = 0; j < COLS; ++j) VEC(R + (n + i) * P + j * VL) = r[i][j];
   }
 }
 
 static float dot(const float *restrict x, const float *restrict y) {
+  vf acc = {0};
+  for (int n = 0; n + VL <= N; n += VL) acc += CVEC(x + n) * CVEC(y + n);
   float s = 0;
-  for (int n = 0; n < N; ++n) s += x[n] * y[n];
+  for (int i = 0; i < VL; ++i) s += acc[i];
+  for (int n = N / VL * VL; n < N; ++n) s += x[n] * y[n];
   return s;
 }
 
@@ -73,22 +115,29 @@ void mamba3_tile(int64_t L, int64_t next, int64_t W, int64_t H, int64_t A, const
     const float *row = proj + t * W, *d = row + at_dt;
     rms_norm(row + at_b, b_weight, eps, k + t * N);
     rms_norm(row + at_c, c_weight, eps, q + t * N);
-#pragma GCC ivdep
     for (int64_t h = 0; h < H; ++h) {
-      const double step = log(1.0 + exp((double)(d[h] + dt_bias[h])));
-      double rate = -log(1.0 + exp((double)d[H + h]));
-      rate = rate < -1e-4 ? rate : -1e-4;
-      const double trap = 1.0 / (1.0 + exp(-(double)d[2 * H + h]));
-      dt[t * H + h] = (float)step;
-      decay[t * H + h] = (float)exp(rate * step);
-      gamma[t * H + h] = (float)(step * trap);
-      beta[t * H + h] = (float)(step * (1.0 - trap));
+      dt[t * H + h] = d[h] + dt_bias[h];
+      decay[t * H + h] = d[H + h];
+      gamma[t * H + h] = d[2 * H + h];
     }
+    for (int64_t a = 0; a < A; ++a) turn[t * A + a] = d[3 * H + a];
+  }
+  /* Long dense loops: softplus(x) = log(1 + exp(x)) in double keeps small steps accurate. */
 #pragma GCC ivdep
-    for (int64_t a = 0; a < A; ++a) { /* tanh(x) * pi */
-      const float e = expf(-2.0f * row[at_dt + 3 * H + a]);
-      turn[t * A + a] = (float)(TWO_PI / 2) * ((1.0f - e) / (1.0f + e));
-    }
+  for (int64_t i = 0; i < total * H; ++i) {
+    const double step = log(1.0 + exp((double)dt[i]));
+    double rate = -log(1.0 + exp((double)decay[i]));
+    rate = rate < -1e-4 ? rate : -1e-4;
+    const double trap = 1.0 / (1.0 + exp(-(double)gamma[i]));
+    dt[i] = (float)step;
+    decay[i] = (float)exp(rate * step);
+    gamma[i] = (float)(step * trap);
+    beta[i] = (float)(step * (1.0 - trap));
+  }
+#pragma GCC ivdep
+  for (int64_t i = 0; i < total * A; ++i) { /* tanh(x) * pi */
+    const float e = fast_exp(-2.0f * turn[i]);
+    turn[i] = (float)(TWO_PI / 2) * ((1.0f - e) / (1.0f + e));
   }
   if (!next) memset(beta + L * H, 0, sizeof(float) * H);
 
@@ -131,20 +180,23 @@ void mamba3_tile(int64_t L, int64_t next, int64_t W, int64_t H, int64_t A, const
         for (int n = 0; n < N; ++n) qb[m][n] *= rd[m];
         for (int n = 0; n < N; ++n) kb[m][n] *= up[m];
       }
+      for (int b = m; b < BLOCK; ++b) memset(qb[b], 0, sizeof(qb[b]));
       memset(y, 0, sizeof(y));
       read_state(m, qb, Rh, y);
       for (int b = 0; b < m; ++b) {
         const float *restrict v = vb[b];
         const float direct = own[b] + skip[h];
-        for (int p = 0; p < P; ++p) y[b][p] += direct * v[p];
+        vf acc[COLS];
+        for (int j = 0; j < COLS; ++j) acc[j] = CVEC(y[b] + j * VL) + direct * CVEC(v + j * VL);
         for (int s = 0; s < b; ++s) {
-          const float w = dot(qb[b], kb[s]), *restrict vs = vb[s];
-          for (int p = 0; p < P; ++p) y[b][p] += w * vs[p];
+          const float w = dot(qb[b], kb[s]);
+          for (int j = 0; j < COLS; ++j) acc[j] += w * CVEC(vb[s] + j * VL);
         }
+        for (int j = 0; j < COLS; ++j) VEC(y[b] + j * VL) = acc[j];
         const float *restrict z = proj + (t + b) * W + h * P;
         float *restrict o = out + (t + b) * inner + h * P;
 #pragma GCC ivdep
-        for (int p = 0; p < P; ++p) o[p] = y[b][p] * (z[p] / (1.0f + expf(-z[p])));
+        for (int p = 0; p < P; ++p) o[p] = y[b][p] * (z[p] / (1.0f + fast_exp(-z[p])));
       }
       for (int b = m; b < BLOCK; ++b) {
         memset(kb[b], 0, sizeof(kb[b]));
