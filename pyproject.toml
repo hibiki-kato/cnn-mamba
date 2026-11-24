@@ -34,5 +34,8 @@ cnn-mamba-export-uniann = "cnn_mamba.export_uniann_scores:main"
 cnn-mamba-uniann-eval = "cnn_mamba.uniann_evaluate:main"
 cnn-mamba-calibrate-joint-frame = "cnn_mamba.calibrate_joint_frame:main"
 
+[tool.setuptools.package-data]
+cnn_mamba = ["*.c"]
+
 [tool.setuptools.packages.find]
 where = ["src"]

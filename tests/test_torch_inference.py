@@ -101,6 +101,7 @@ class TorchInferenceTests(unittest.TestCase):
                                    chunks_per_group=4, compile_scan=True)
             torch.testing.assert_close(actual.cpu().double(), expected, rtol=3e-5, atol=3e-5)
 
+    @patch("cnn_mamba.mamba3_torch._CPU_KERNEL", False)  # inspects the PyTorch scan
     def test_bf16_autocast_preserves_fp32_scan_context_and_checkpoint(self):
         model = SpliceMamba(d_model=64, d_state=16, n_layers=1, dropout=0.0).eval()
         keys = tuple(model.state_dict())
@@ -221,6 +222,26 @@ assert "mamba_ssm" not in sys.modules
         with patch("torch.cuda.is_available", return_value=True):
             self.assertEqual(resolve_device().type, "cuda")
             self.assertEqual(str(resolve_device("cuda:1")), "cuda:1")
+
+    def test_cpu_kernel_matches_independent_recurrence(self):
+        import cnn_mamba.mamba3_torch as module
+        from cnn_mamba.mamba3_cpu import load_kernel
+        if load_kernel(8, 16) is None:
+            self.skipTest("no C compiler")
+        torch.manual_seed(7)
+        layer = Mamba3Torch(32, 8, 16).eval()
+        layer.chunks_per_group = 1
+        with torch.inference_mode(), patch.object(module, "_CPU_KERNEL", True):
+            for strong_decay in (False, True):
+                if strong_decay:  # exercise folding the decay scalar into the state
+                    layer.dt_bias.data += 12.0
+                for length in (1, 7, 8, 9, 63, 64, 65, 129):
+                    u = torch.randn(2, length, 32)
+                    expected = recurrent_reference(*layer.prepare(layer.in_proj(u))).float()
+                    expected = layer.out_proj(expected.reshape(2, length, -1))
+                    scale = float(expected.abs().max())
+                    torch.testing.assert_close(layer(u), expected, rtol=0, atol=2e-5 * max(1.0, scale))
+        self.assertNotEqual((torch.tensor([1e-39]) * 1.0).item(), 0.0)  # denormals untouched
 
     def test_single_pass_site_and_frame_scores_match_separate_commands(self):
         with tempfile.TemporaryDirectory() as directory:

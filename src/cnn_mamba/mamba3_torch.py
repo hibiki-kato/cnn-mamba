@@ -22,6 +22,10 @@ from torch.nn import functional as F
 _CPU_CHUNKS_PER_GROUP = int(os.environ.get("CNN_MAMBA_CPU_CHUNKS_PER_GROUP", "8"))
 
 
+# Opt-in C kernel for the layer body on CPU (mamba3_cpu); PyTorch otherwise.
+_CPU_KERNEL = os.environ.get("CNN_MAMBA_CPU_KERNEL", "0") == "1"
+
+
 class RMSNorm(nn.Module):
     def __init__(self, size, eps=1e-5):
         super().__init__()
@@ -291,6 +295,14 @@ class Mamba3Torch(nn.Module):
         batch, length, _ = u.shape
         groups = self.scan_group_size(batch, u.device)
         tile = self.chunk_size * groups
+        if _CPU_KERNEL:
+            from .mamba3_cpu import KernelState, load_kernel
+            kernel = load_kernel(self.d_state, self.headdim)
+            if kernel is not None:
+                state = KernelState(self, batch)
+                return torch.cat([self.out_proj(state.advance(
+                    kernel, self.in_proj(u[:, start:start + tile + 1]), min(tile, length - start)))
+                    for start in range(0, length, tile)], dim=1)
         outputs, carry = [], None
         for start in range(0, length, tile):
             owned = min(tile, length - start)

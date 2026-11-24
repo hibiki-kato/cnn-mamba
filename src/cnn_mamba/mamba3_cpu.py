@@ -1,0 +1,79 @@
+"""Optional C kernel for the Mamba3 layer body on CPU (see mamba3_cpu.c).
+
+The kernel has no dependencies besides a C compiler and libm and is built on
+first use; without a compiler the caller keeps the pure PyTorch path.
+"""
+
+import ctypes
+import os
+import subprocess
+import tempfile
+import warnings
+from functools import lru_cache
+from pathlib import Path
+
+import torch
+
+_SOURCE = Path(__file__).with_name("mamba3_cpu.c")
+# The math flags let GCC vectorise exp/sin/cos through libmvec. They are used for
+# compiling only: at link time GCC would switch the process to flush-to-zero.
+_FLAGS = ["-O3", "-march=native", "-mprefer-vector-width=512", "-fno-math-errno",
+          "-fno-trapping-math", "-ffinite-math-only", "-funsafe-math-optimizations"]
+
+
+@lru_cache(maxsize=None)
+def load_kernel(d_state, headdim):
+    """Build and load the kernel for these dimensions; None if that is impossible."""
+    if d_state % 8:
+        return None
+    compiler = os.environ.get("CC", "cc")
+    flags = os.environ.get("CNN_MAMBA_CPU_CFLAGS")
+    flags = _FLAGS if flags is None else flags.split()
+    try:
+        # Loaded libraries stay mapped after the private build directory is gone.
+        with tempfile.TemporaryDirectory(prefix="cnn-mamba-cpu-") as build:
+            obj, lib = f"{build}/k.o", f"{build}/k.so"
+            subprocess.run([compiler, "-std=gnu11", *flags, f"-DN={d_state}", f"-DP={headdim}", "-fPIC",
+                            "-c", str(_SOURCE), "-o", obj], check=True, capture_output=True, text=True)
+            subprocess.run([compiler, "-shared", obj, "-o", lib, "-lm"],
+                           check=True, capture_output=True, text=True)
+            kernel = ctypes.CDLL(lib)
+    except (OSError, subprocess.CalledProcessError) as error:
+        warnings.warn(f"CPU kernel unavailable, using PyTorch: {getattr(error, 'stderr', None) or error}")
+        return None
+    kernel.mamba3_work.restype = ctypes.c_int64
+    kernel.mamba3_work.argtypes = [ctypes.c_int64] * 3
+    kernel.mamba3_tile.restype = None
+    kernel.mamba3_tile.argtypes = ([ctypes.c_int64] * 5 + [ctypes.c_void_p] * 7
+                                   + [ctypes.c_float] + [ctypes.c_void_p] * 5)
+    return kernel
+
+
+class KernelState:
+    """Recurrent state of one layer over one batch of sequences."""
+
+    def __init__(self, layer, batch):
+        heads, n, p, angles = layer.nheads, layer.d_state, layer.headdim, layer.num_rope_angles
+        self.state = torch.zeros(batch, heads, n, p)
+        self.scale = torch.ones(batch, heads)
+        self.theta = torch.zeros(batch, heads, angles, dtype=torch.float64)
+        self.constants = [x.detach().float().contiguous() for x in (
+            layer.C_bias.reshape(heads, n), layer.B_bias.reshape(heads, n), layer.D.reshape(heads),
+            layer.dt_bias.reshape(heads), layer.B_norm.weight, layer.C_norm.weight)]
+        self.layer, self.work = layer, None
+
+    def advance(self, kernel, proj, owned):
+        """Consume ``owned`` projected tokens (plus one lookahead token if present)."""
+        layer, proj = self.layer, proj.float().contiguous()
+        batch, total, width = proj.shape
+        heads, angles = layer.nheads, layer.num_rope_angles
+        out = torch.empty(batch, owned, layer.d_inner)
+        size = kernel.mamba3_work(owned, heads, angles)
+        if self.work is None or self.work.numel() < size:
+            self.work = torch.empty(size)
+        for b in range(batch):
+            kernel.mamba3_tile(owned, total - owned, width, heads, angles, proj[b].data_ptr(),
+                               *(x.data_ptr() for x in self.constants), layer.B_norm.eps,
+                               self.state[b].data_ptr(), self.scale[b].data_ptr(), self.theta[b].data_ptr(),
+                               self.work.data_ptr(), out[b].data_ptr())
+        return out
