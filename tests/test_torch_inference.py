@@ -222,6 +222,53 @@ assert "mamba_ssm" not in sys.modules
             self.assertEqual(resolve_device().type, "cuda")
             self.assertEqual(str(resolve_device("cuda:1")), "cuda:1")
 
+    def test_single_pass_site_and_frame_scores_match_separate_commands(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # A gap longer than several windows exercises the all-N output cache.
+            text = "ATGGTAGTAATGCGTAG" * 9 + "N" * 300 + "TAGATGGTCAGTGATAA" * 9
+            fasta = root / "tiny.fa"
+            fasta.write_text(">tiny\n" + text + "\n")
+            pysam.faidx(str(fasta))
+            torch.manual_seed(3)
+            model = SpliceMamba(d_model=16, d_state=8, n_layers=1, joint_frame_auxiliary=True)
+            checkpoint = root / "model.pt"
+            torch.save({"model_state_dict": model.state_dict(), "epoch": 1,
+                        "config": dict(d_model=16, d_state=8, n_layers=1,
+                                       window_size=64, stride=32)}, checkpoint)
+
+            def run(name, output, *extra):
+                argv = [name, "--checkpoint", str(checkpoint), "--fasta", str(fasta), "--chrom", "tiny",
+                        "--output-dir", str(output), "--device", "cpu", *extra]
+                module = importlib.import_module("cnn_mamba." + name)
+                with patch.object(sys, "argv", argv):
+                    module.main()
+
+            for batch in ("1", "2"):
+                base = root / batch
+                run("score_chromosome", base / "site", "--batch-size", batch)
+                run("score_joint_frame_chromosome", base / "frame", "--batch-size", batch)
+                forward = SpliceMamba.forward
+                calls = []
+
+                def counted(self, *args, **kwargs):
+                    calls.append(1)
+                    return forward(self, *args, **kwargs)
+
+                with patch.object(SpliceMamba, "forward", counted):
+                    run("score_joint_frame_chromosome", base / "both_frame", "--batch-size", batch,
+                        "--site-output-dir", str(base / "both_site"))
+                batches = -(-len(range(0, len(text), 32)) // int(batch))
+                self.assertLess(len(calls), batches)
+                for separate, single in (("site", "both_site"), ("frame", "both_frame")):
+                    paths = sorted((base / separate).glob("*.npy"))
+                    self.assertTrue(paths)
+                    self.assertEqual([p.name for p in paths],
+                                     [p.name for p in sorted((base / single).glob("*.npy"))])
+                    for path in paths:
+                        np.testing.assert_array_equal(np.load(path), np.load(base / single / path.name))
+                    self.assertTrue((base / single / ".complete.json").is_file())
+
     def test_all_scoring_commands_on_cpu_with_real_mamba_layers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

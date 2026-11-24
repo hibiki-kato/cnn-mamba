@@ -14,7 +14,7 @@ import torch
 
 from .model import model_from_checkpoint
 from .inference import add_batch_arguments, add_device_argument, configure_batch_size, configure_threads, resolve_device, inference_precision, completed_output, prepare_inference_model
-from .score_chromosome import encode, keep_bounds
+from .score_chromosome import SiteWriter, encode, keep_bounds
 
 
 def main():
@@ -24,6 +24,8 @@ def main():
     parser.add_argument("--chrom", required=True)
     parser.add_argument("--display-chrom", default="chrX")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--site-output-dir", type=Path,
+                        help="Also write candidate-site scores (as score_chromosome) from the same forward pass.")
     add_batch_arguments(parser)
     add_device_argument(parser)
     parser.add_argument(
@@ -66,7 +68,9 @@ def main():
         parser.error("temperature must be positive")
 
     sentinel = args.output_dir / ".complete.json"
-    if completed_output(args.output_dir, args.precision, args.compile_scan):
+    if completed_output(args.output_dir, args.precision, args.compile_scan) and (
+            args.site_output_dir is None
+            or completed_output(args.site_output_dir, args.precision, args.compile_scan)):
         print(f"already complete: {args.output_dir}", flush=True)
         return
     device = resolve_device(args.device)
@@ -116,6 +120,9 @@ def main():
         None if vector_bias is None
         else torch.tensor(vector_bias, dtype=torch.float32, device=device)
     )
+    writer = None if args.site_output_dir is None else SiteWriter(
+        args.site_output_dir, fasta, args.chrom, chrom_len)
+    all_n_outputs = None
     expected_position = 0
     started = time.time()
     with torch.inference_mode(), inference_precision(args.precision, device):
@@ -127,8 +134,17 @@ def main():
                     args.chrom, start, min(chrom_len, start + window)
                 ).upper()
                 encoded.append(encode(text + "N" * (window - len(text))))
-            sequence = torch.from_numpy(np.stack(encoded)).long().to(device)
-            outputs = model(sequence, return_joint_frame=True)
+            # Identical all-N batches (assembly gaps) have identical outputs: compute once.
+            all_n = len(encoded) == args.batch_size and all((item == 4).all() for item in encoded)
+            if all_n and all_n_outputs is not None:
+                outputs = all_n_outputs
+            else:
+                sequence = torch.from_numpy(np.stack(encoded)).long().to(device)
+                outputs = model(sequence, return_joint_frame=True)
+                if all_n:
+                    all_n_outputs = outputs
+            if writer is not None:
+                splice, start_stop = (o.float().softmax(-1).cpu().numpy() for o in outputs[:2])
             raw_logits = outputs[2].float()
             if vector_scale_tensor is not None:
                 calibrated_logits = (
@@ -144,6 +160,9 @@ def main():
                 left, right = keep_bounds(
                     window_index, len(starts), window, stride
                 )
+                if writer is not None:
+                    writer.add(start, encoded[local_index], left, right,
+                               splice[local_index], start_stop[local_index])
                 valid_right = min(right, chrom_len - start)
                 if valid_right <= left:
                     continue
@@ -167,6 +186,8 @@ def main():
                 print(f"processed={done:,}/{len(starts):,}", flush=True)
 
     fasta.close()
+    if writer is not None:
+        writer.finish(args, checkpoint, device, args.batch_size, window, stride, started)
     if expected_position != chrom_len:
         raise RuntimeError(f"incomplete coverage: {expected_position}/{chrom_len}")
     probabilities.flush()
