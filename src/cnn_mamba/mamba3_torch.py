@@ -18,8 +18,6 @@ from torch.nn import functional as F
 
 # Experiment switch (20261123-cpu-compile): "assoc" (default) or "sequential".
 _CPU_BLOCK_SCAN = os.environ.get("CNN_MAMBA_CPU_BLOCK_SCAN", "assoc")
-# "chunked" (default) or "recurrent" (mamba3_cpu C++ per-token recurrence).
-_CPU_SCAN = os.environ.get("CNN_MAMBA_CPU_SCAN", "chunked")
 
 
 class RMSNorm(nn.Module):
@@ -277,11 +275,6 @@ class Mamba3Torch(nn.Module):
         # Outer autocast may use BF16 for projections, but recurrent state and
         # scan matrix operations retain FP32 accumulation on every device.
         with torch.autocast(u.device.type, enabled=False):
-            if u.device.type == "cpu" and _CPU_SCAN == "recurrent" and not torch.is_grad_enabled():
-                from .mamba3_cpu import siso_scan_recurrent, compiled_siso_scan_recurrent
-                scan = compiled_siso_scan_recurrent() if self.compile_scan else siso_scan_recurrent
-                y = scan(*values)
-            else:
-                y = siso_scan(*values, self.chunk_size, self.scan_group_size(batch, u.device),
-                              compile_scan=self.compile_scan)
+            y = siso_scan(*values, self.chunk_size, self.scan_group_size(batch, u.device),
+                          compile_scan=self.compile_scan)
         return self.out_proj(y.reshape(batch, length, self.d_inner))
