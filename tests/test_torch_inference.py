@@ -59,10 +59,8 @@ def recurrent_reference(q, k, v, adt, dt, trap, angles, q_bias, k_bias, skip, z)
 
 
 class TorchInferenceTests(unittest.TestCase):
-    def test_compilation_is_optional_and_cuda_inference_only(self):
+    def test_compilation_is_optional_and_inference_only(self):
         model = SpliceMamba(d_model=16, d_state=8, n_layers=1).eval()
-        with self.assertRaisesRegex(ValueError, 'CUDA'):
-            model.enable_compiled_scan()
         with patch('torch.compile', side_effect=AssertionError('eager inference must not compile')):
             with torch.inference_mode():
                 model(torch.zeros(1, 65, dtype=torch.long))
@@ -71,8 +69,18 @@ class TorchInferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'eval'):
             layer(torch.zeros(1, 65, 16))
         layer.eval()
-        with torch.inference_mode(), self.assertRaisesRegex(ValueError, 'CUDA'):
+        with self.assertRaisesRegex(ValueError, 'gradients disabled'):
             layer(torch.zeros(1, 65, 16))
+
+    def test_compiled_scan_runs_on_cpu_and_matches_eager(self):
+        torch.manual_seed(1252)
+        model = SpliceMamba(d_model=16, d_state=8, n_layers=1).eval()
+        tokens = torch.randint(0, 5, (2, 129))
+        with torch.inference_mode():
+            eager = model(tokens)
+            model.enable_compiled_scan()
+            compiled = model(tokens)
+        torch.testing.assert_close(compiled, eager, rtol=1e-4, atol=1e-4)
 
     @unittest.skipUnless(torch.cuda.is_available() and torch.version.hip is None, 'NVIDIA CUDA unavailable')
     def test_compiled_scan_matches_independent_recurrence_with_group_and_padding_boundaries(self):

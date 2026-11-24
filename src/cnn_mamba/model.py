@@ -157,9 +157,9 @@ class SpliceMamba(nn.Module):
         )
 
     def enable_compiled_scan(self):
-        """Opt into torch.compile for CUDA inference; weights/forward stay shared."""
-        if self.backend != 'torch' or next(self.parameters()).device.type != 'cuda':
-            raise ValueError('compiled scan requires the PyTorch backend on CUDA')
+        """Opt into torch.compile for CUDA/CPU inference; weights/forward stay shared."""
+        if self.backend != 'torch' or next(self.parameters()).device.type not in ('cuda', 'cpu'):
+            raise ValueError('compiled scan requires the PyTorch backend on CUDA or CPU')
         for layer in self.modules():
             if isinstance(layer, Mamba3Torch):
                 layer.compile_scan = True

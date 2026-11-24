@@ -157,8 +157,8 @@ def siso_scan(q, k, v, adt, dt, trap, angles, q_bias, k_bias, skip, z,
     """
     if chunk_size < 1 or chunks_per_group < 1:
         raise ValueError("chunk_size and chunks_per_group must be positive")
-    if compile_scan and (v.device.type != "cuda" or torch.is_grad_enabled()):
-        raise ValueError("compiled scan requires CUDA inference with gradients disabled")
+    if compile_scan and (v.device.type not in ("cuda", "cpu") or torch.is_grad_enabled()):
+        raise ValueError("compiled scan requires CUDA or CPU inference with gradients disabled")
     batch, length, heads, width = v.shape
     if length == 0:
         return v
