@@ -8,11 +8,18 @@ SISO, without output RMSNorm or streaming caches.
 """
 
 import math
+import os
 from functools import lru_cache
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+
+# Chunks (of 64 tokens) per scan group on CPU at batch 1; the group is the
+# cache tile of the chunked scan. 8 was fastest on a Ryzen 9 9950X (4-10 within
+# noise, 16 -18%, 32 -50%); retune per CPU (L2/L3 size) with this variable.
+_CPU_CHUNKS_PER_GROUP = int(os.environ.get("CNN_MAMBA_CPU_CHUNKS_PER_GROUP", "8"))
 
 
 class RMSNorm(nn.Module):
@@ -228,7 +235,8 @@ class Mamba3Torch(nn.Module):
             blocks = min(64, max(4, 384 // max(1, batch_size * self.nheads)))
             return 1 << (blocks.bit_length() - 1)
         if device.type == "cpu":
-            blocks = min(16, max(4, 16 // max(1, batch_size)))
+            limit = _CPU_CHUNKS_PER_GROUP
+            blocks = min(limit, max(min(4, limit), limit // max(1, batch_size)))
             return 1 << (blocks.bit_length() - 1)
         return 16
 

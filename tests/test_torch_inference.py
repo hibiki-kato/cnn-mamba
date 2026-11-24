@@ -124,7 +124,7 @@ class TorchInferenceTests(unittest.TestCase):
             self.assertEqual(layer.scan_group_size(1, torch.device("cuda")), 64)
             self.assertEqual(layer.scan_group_size(4, torch.device("cuda")), 16)
             self.assertEqual(layer.scan_group_size(16, torch.device("cuda")), 4)
-        self.assertEqual(layer.scan_group_size(1, torch.device("cpu")), 16)
+        self.assertEqual(layer.scan_group_size(1, torch.device("cpu")), 8)
         self.assertEqual(layer.scan_group_size(4, torch.device("cpu")), 4)
         self.assertEqual(layer.scan_group_size(1, torch.device("mps")), 16)
         layer.chunks_per_group = 7
