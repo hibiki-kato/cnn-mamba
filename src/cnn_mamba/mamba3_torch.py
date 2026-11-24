@@ -149,14 +149,19 @@ def _compiled_scan_group():
 
 
 def siso_scan(q, k, v, adt, dt, trap, angles, q_bias, k_bias, skip, z,
-              chunk_size=64, chunks_per_group=16, *, compile_scan=False):
+              chunk_size=64, chunks_per_group=16, *, compile_scan=False,
+              owned=None, carry=None):
     """Mamba3 scan with batched local blocks and parallel block-state propagation.
 
     All tensor arithmetic stays on the input device. The Python loop handles
     groups of blocks; within-block work uses batched matrix operations. Block
-    propagation uses batched matrices on GPU and an associative scan on CPU.
+    propagation uses batched matrices on GPU and a sequential scan on CPU.
     Scratch memory is bounded by chunk_size and chunks_per_group, not the
     square of the sequence length.
+
+    With ``owned``, scan only the first ``owned`` tokens from ``carry`` and return
+    ``(output, carry)``; one further token, if present, supplies only its
+    trapezoidal contribution. This lets a caller stream a sequence in tiles.
     """
     if chunk_size < 1 or chunks_per_group < 1:
         raise ValueError("chunk_size and chunks_per_group must be positive")
@@ -165,16 +170,22 @@ def siso_scan(q, k, v, adt, dt, trap, angles, q_bias, k_bias, skip, z,
     batch, length, heads, width = v.shape
     if length == 0:
         return v
+    streaming = owned is not None
+    if streaming:
+        length = owned
     dt, adt = dt.float(), adt.float()
     trap = trap.float().sigmoid()
     gamma = dt * trap
     # The next token's trapezoidal contribution affects later outputs only;
     # keep it out of the current token's diagonal below.
     scale = gamma + F.pad((dt * (1 - trap))[:, 1:], (0, 0, 0, 1))
-    state = torch.zeros(batch, heads, k.shape[-1], width,
-                        device=v.device, dtype=torch.float32)
-    angle_state = torch.zeros(batch, heads, angles.shape[-1],
-                              device=v.device, dtype=torch.float32)
+    if carry is not None:
+        state, angle_state = carry
+    else:
+        state = torch.zeros(batch, heads, k.shape[-1], width,
+                            device=v.device, dtype=torch.float32)
+        angle_state = torch.zeros(batch, heads, angles.shape[-1],
+                                  device=v.device, dtype=torch.float32)
     cuda_ops = v.device.type == "cuda"
     local_noncausal = None if cuda_ops else torch.ones(
         chunk_size, chunk_size, device=v.device, dtype=torch.bool,
@@ -190,7 +201,8 @@ def siso_scan(q, k, v, adt, dt, trap, angles, q_bias, k_bias, skip, z,
             q_bias, k_bias, skip, z[:, start:end], gamma[:, start:end],
             scale[:, start:end], state, angle_state, chunk_size, local_noncausal)
         outputs.append(out)
-    return torch.cat(outputs, dim=1)
+    output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
+    return (output, (state, angle_state)) if streaming else output
 
 
 class Mamba3Torch(nn.Module):
@@ -260,6 +272,8 @@ class Mamba3Torch(nn.Module):
         if self.compile_scan and self.training:
             raise ValueError("compiled scan requires eval() inference")
         batch, length, _ = u.shape
+        if u.device.type == "cpu" and not torch.is_grad_enabled() and length:
+            return self._forward_tiled(u)
         values = self.prepare(self.in_proj(u))
         # Outer autocast may use BF16 for projections, but recurrent state and
         # scan matrix operations retain FP32 accumulation on every device.
@@ -267,3 +281,22 @@ class Mamba3Torch(nn.Module):
             y = siso_scan(*values, self.chunk_size, self.scan_group_size(batch, u.device),
                           compile_scan=self.compile_scan)
         return self.out_proj(y.reshape(batch, length, self.d_inner))
+
+    def _forward_tiled(self, u):
+        """CPU inference: run projection, scan and output projection tile by tile.
+
+        The expanded activations (about 38 MB per layer for 10 kb) then stay in
+        cache instead of being streamed through memory once per operation.
+        """
+        batch, length, _ = u.shape
+        groups = self.scan_group_size(batch, u.device)
+        tile = self.chunk_size * groups
+        outputs, carry = [], None
+        for start in range(0, length, tile):
+            owned = min(tile, length - start)
+            values = self.prepare(self.in_proj(u[:, start:start + owned + 1]))
+            with torch.autocast(u.device.type, enabled=False):
+                y, carry = siso_scan(*values, self.chunk_size, groups, compile_scan=self.compile_scan,
+                                     owned=owned, carry=carry)
+            outputs.append(self.out_proj(y.reshape(batch, owned, self.d_inner)))
+        return torch.cat(outputs, dim=1)
