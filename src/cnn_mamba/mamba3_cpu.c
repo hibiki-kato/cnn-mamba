@@ -33,6 +33,19 @@ static inline float fast_exp(float x) {
   return y * scale.f;
 }
 
+/* sin and cos for 0 <= x < 2 pi: reduce to |r| <= pi/4 (two-part pi/2), Cephes polynomials */
+static inline void fast_sincos(float x, float *sn, float *cs) {
+  const float n = floorf(x * 0.636619772367581343f + 0.5f);
+  const float r = (x - n * 1.5707963705062866f) + n * 4.371139e-8f, z = r * r;
+  const float s = ((-1.9515295891e-4f * z + 8.3321608736e-3f) * z - 1.6666654611e-1f) * z * r + r;
+  const float c = ((2.443315711809948e-5f * z - 1.388731625493765e-3f) * z + 4.166664568298827e-2f) * z * z
+                  - 0.5f * z + 1.0f;
+  const int q = (int)n & 3;
+  const float a = q & 1 ? c : s, b = q & 1 ? s : c;
+  *sn = q & 2 ? -a : a;
+  *cs = (q == 1 || q == 2) ? -b : b;
+}
+
 /* Portable vector extension (GCC and clang): explicit registers instead of relying on the
  * auto-vectoriser, whose quality varies a lot between compiler versions. */
 #ifdef __AVX512F__
@@ -100,14 +113,14 @@ static void rotate(float *restrict x, const float *restrict cs, const float *res
   }
 }
 
-/* proj: (L + next) x W rows [z, v, b, c, dt, a, trap, angles]; work: at least mamba3_work() floats.
- * R: H x N x P, c: H, theta: H x A carry the state; out: L x (H P). */
+/* proj: (L + next) rows W floats apart (W < 0 walks them backwards, as out_stride does for out) [z, v, b, c, dt, a, trap, angles]; work: at least mamba3_work() floats.
+ * R: H x N x P, scale: H, theta: H x A carry the state; out: L x (H P). */
 int64_t mamba3_work(int64_t L, int64_t H, int64_t A) { return (L + 1) * (2 * N + 4 * H + A); }
 
 void mamba3_tile(int64_t L, int64_t next, int64_t W, int64_t H, int64_t A, const float *restrict proj,
                  const float *c_bias, const float *b_bias, const float *skip, const float *dt_bias,
                  const float *b_weight, const float *c_weight, float eps, float *R, float *scale,
-                 double *theta, float *restrict work, float *restrict out) {
+                 double *theta, float *restrict work, float *out, int64_t out_stride) {
   const int64_t inner = H * P, at_b = 2 * inner, at_c = at_b + N, at_dt = at_c + N, total = L + next;
   float *k = work, *q = k + (L + 1) * N, *dt = q + (L + 1) * N, *decay = dt + (L + 1) * H,
         *gamma = decay + (L + 1) * H, *beta = gamma + (L + 1) * H, *turn = beta + (L + 1) * H;
@@ -169,9 +182,7 @@ void mamba3_tile(int64_t L, int64_t next, int64_t W, int64_t H, int64_t A, const
           angle[j] = (float)th[j];
         }
 #pragma GCC ivdep
-        for (int64_t j = 0; j < A; ++j) cs[j] = cosf(angle[j]);
-#pragma GCC ivdep
-        for (int64_t j = 0; j < A; ++j) sn[j] = sinf(angle[j]);
+        for (int64_t j = 0; j < A; ++j) fast_sincos(angle[j], &sn[j], &cs[j]);
         for (int n = 0; n < N; ++n) qb[m][n] = q[i * N + n] + c_bias[h * N + n];
         for (int n = 0; n < N; ++n) kb[m][n] = k[i * N + n] + b_bias[h * N + n];
         rotate(qb[m], cs, sn, (int)A);
@@ -194,7 +205,7 @@ void mamba3_tile(int64_t L, int64_t next, int64_t W, int64_t H, int64_t A, const
         }
         for (int j = 0; j < COLS; ++j) VEC(y[b] + j * VL) = acc[j];
         const float *restrict z = proj + (t + b) * W + h * P;
-        float *restrict o = out + (t + b) * inner + h * P;
+        float *restrict o = out + (t + b) * out_stride + h * P;
 #pragma GCC ivdep
         for (int p = 0; p < P; ++p) o[p] = y[b][p] * (z[p] / (1.0f + fast_exp(-z[p])));
       }

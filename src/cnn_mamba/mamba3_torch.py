@@ -295,7 +295,7 @@ class Mamba3Torch(nn.Module):
     def forward_kernel(self, kernel, u, out, *, reverse=False, accumulate=False):
         """Run the C kernel over ``u`` (or over reversed ``u``, writing back in input order) into ``out``.
 
-        Reversal happens per tile, in cache, instead of flipping whole sequences.
+        The kernel walks each tile backwards, so no sequence is ever flipped.
         """
         from .mamba3_cpu import KernelState
         batch, length, _ = u.shape
@@ -303,16 +303,16 @@ class Mamba3Torch(nn.Module):
         state = KernelState(self, batch)
         for start in range(0, length, tile):
             owned = min(tile, length - start)
-            if reverse:
-                low = length - start - owned
-                part = u[:, max(0, low - 1):length - start].flip(1)
-            else:
-                low, part = start, u[:, start:start + owned + 1]
-            y = self.out_proj(state.advance(kernel, state.project(part), owned))
-            if reverse:
-                y = y.flip(1)
+            low = length - start - owned if reverse else start
+            part = u[:, max(0, low - 1):low + owned] if reverse else u[:, low:low + owned + 1]
+            y = state.advance(kernel, state.project(part), owned, reverse)
             target = out[:, low:low + owned]
-            target.add_(y) if accumulate else target.copy_(y)
+            if type(self.out_proj) is nn.Linear and out.dtype == torch.float32 and not torch.is_autocast_enabled("cpu"):
+                for b in range(batch):
+                    torch.addmm(target[b], y[b], self.out_proj.weight.t(), beta=int(accumulate), out=target[b])
+            else:
+                y = self.out_proj(y)
+                target.add_(y) if accumulate else target.copy_(y)
         return out
 
     def _forward_tiled(self, u):

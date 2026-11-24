@@ -71,7 +71,11 @@ class CNNBiMamba3Block(nn.Module):
 
     def forward(self, x):
         y = self.cnn_norm(x).transpose(1, 2)
-        y = self.pointwise(F.gelu(self.depthwise(y))).transpose(1, 2)
+        y = F.gelu(self.depthwise(y))
+        if x.device.type == "cpu" and not torch.is_grad_enabled() and type(self.pointwise) is nn.Conv1d:
+            y = F.linear(y.transpose(1, 2), self.pointwise.weight.squeeze(-1), self.pointwise.bias)
+        else:
+            y = self.pointwise(y).transpose(1, 2)
         if not torch.is_grad_enabled() and not self.training:  # fresh tensors: add in place
             x = y.contiguous().add_(x)
             return self.mamba(self.mamba_norm(x)).add_(x)

@@ -45,7 +45,7 @@ def load_kernel(d_state, headdim):
     kernel.mamba3_work.argtypes = [ctypes.c_int64] * 3
     kernel.mamba3_tile.restype = None
     kernel.mamba3_tile.argtypes = ([ctypes.c_int64] * 5 + [ctypes.c_void_p] * 7
-                                   + [ctypes.c_float] + [ctypes.c_void_p] * 5)
+                                   + [ctypes.c_float] + [ctypes.c_void_p] * 5 + [ctypes.c_int64])
     return kernel
 
 
@@ -74,8 +74,12 @@ class KernelState:
             torch.mm(u[b], linear.weight.t(), out=buffer[b])
         return buffer
 
-    def advance(self, kernel, proj, owned):
-        """Consume ``owned`` projected tokens (plus one lookahead token if present)."""
+    def advance(self, kernel, proj, owned, reverse=False):
+        """Consume ``owned`` projected tokens (plus one lookahead token if present).
+
+        With ``reverse`` the rows are scanned from the last to the first (lookahead first), and
+        the output keeps input order.
+        """
         layer, proj = self.layer, proj.float().contiguous()
         batch, total, width = proj.shape
         heads, angles = layer.nheads, layer.num_rope_angles
@@ -86,8 +90,13 @@ class KernelState:
         if self.work is None or self.work.numel() < size:
             self.work = torch.empty(size)
         for b in range(batch):
-            kernel.mamba3_tile(owned, total - owned, width, heads, angles, proj[b].data_ptr(),
+            rows, stride = proj[b].data_ptr(), width
+            target, out_stride = out[b].data_ptr(), layer.d_inner
+            if reverse:
+                rows, stride = rows + 4 * width * (total - 1), -width
+                target, out_stride = target + 4 * layer.d_inner * (owned - 1), -layer.d_inner
+            kernel.mamba3_tile(owned, total - owned, stride, heads, angles, rows,
                                *(x.data_ptr() for x in self.constants), layer.B_norm.eps,
                                self.state[b].data_ptr(), self.scale[b].data_ptr(), self.theta[b].data_ptr(),
-                               self.work.data_ptr(), out[b].data_ptr())
+                               self.work.data_ptr(), target, out_stride)
         return out

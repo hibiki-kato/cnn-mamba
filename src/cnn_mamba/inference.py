@@ -52,21 +52,31 @@ def hardware_memory(device):
     return total
 
 
+def _prefer_onednn():
+    override = os.environ.get("CNN_MAMBA_CPU_ONEDNN")
+    if override is not None:
+        return override == "1"
+    if platform.machine().lower() not in {"x86_64", "amd64"}:
+        return False
+    try:
+        info = open("/proc/cpuinfo").read()
+    except OSError:
+        return False
+    return "AuthenticAMD" in info and "avx512f" in info
+
+
 def prepare_inference_model(model, device, precision, compile_scan=False):
     """Device-specific inference setup shared by the scoring commands.
 
-    On x86 CPUs, FP32 Linear/Conv layers run through oneDNN: torch's default
-    FP32 GEMM is MKL, which takes a generic path on AMD CPUs (Ryzen 9 9950X:
-    2x faster projections, +31% end to end). Outputs are unchanged. BF16
-    already dispatches to oneDNN, and other platforms are not measured yet.
-    Set CNN_MAMBA_CPU_ONEDNN=0 to disable.
+    On AMD CPUs with AVX-512, FP32 Linear/Conv layers run through oneDNN: torch's
+    FP32 GEMM is MKL, which takes a generic path there (Ryzen 9 9950X projections:
+    119 vs 237 GFLOP/s on one thread). On Intel MKL is faster (Xeon 6258R: 31 vs 51 ms
+    per layer-direction), so it is kept. CNN_MAMBA_CPU_ONEDNN=1 or 0 overrides.
     """
     if compile_scan:
         model.enable_compiled_scan()
     if (device.type == "cpu" and precision == "fp32"
-            and platform.machine().lower() in {"x86_64", "amd64"}
-            and torch.backends.mkldnn.is_available()
-            and os.environ.get("CNN_MAMBA_CPU_ONEDNN", "1") != "0"):
+            and torch.backends.mkldnn.is_available() and _prefer_onednn()):
         model = torch.utils.mkldnn.to_mkldnn(model)
     return model
 
