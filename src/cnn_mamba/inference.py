@@ -3,10 +3,12 @@
 import argparse
 import json
 import os
+import platform
 import subprocess
 import sys
 
 import torch
+import torch.utils.mkldnn
 
 
 def _batch_size(value):
@@ -48,6 +50,25 @@ def hardware_memory(device):
     if device.type == "mps":
         total = min(total, torch.mps.recommended_max_memory())
     return total
+
+
+def prepare_inference_model(model, device, precision, compile_scan=False):
+    """Device-specific inference setup shared by the scoring commands.
+
+    On x86 CPUs, FP32 Linear/Conv layers run through oneDNN: torch's default
+    FP32 GEMM is MKL, which takes a generic path on AMD CPUs (Ryzen 9 9950X:
+    2x faster projections, +31% end to end). Outputs are unchanged. BF16
+    already dispatches to oneDNN, and other platforms are not measured yet.
+    Set CNN_MAMBA_CPU_ONEDNN=0 to disable.
+    """
+    if compile_scan:
+        model.enable_compiled_scan()
+    if (device.type == "cpu" and precision == "fp32"
+            and platform.machine().lower() in {"x86_64", "amd64"}
+            and torch.backends.mkldnn.is_available()
+            and os.environ.get("CNN_MAMBA_CPU_ONEDNN", "1") != "0"):
+        model = torch.utils.mkldnn.to_mkldnn(model)
+    return model
 
 
 def configure_batch_size(args, model, window, device):

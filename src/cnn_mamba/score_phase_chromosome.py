@@ -13,7 +13,7 @@ import pysam
 import torch
 
 from .model import model_from_checkpoint
-from .inference import add_batch_arguments, add_device_argument, configure_batch_size, configure_threads, resolve_device, inference_precision, completed_output
+from .inference import add_batch_arguments, add_device_argument, configure_batch_size, configure_threads, resolve_device, inference_precision, completed_output, prepare_inference_model
 from .score_chromosome import encode, keep_bounds
 
 
@@ -63,8 +63,7 @@ def main():
     )
 
     model = model_from_checkpoint(checkpoint, device).eval()
-    if args.compile_scan:
-        model.enable_compiled_scan()
+    model = prepare_inference_model(model, device, args.precision, args.compile_scan)
     args.batch_size = configure_batch_size(args, model, window, device)
     print(f"device={device} backend=torch batch_size={args.batch_size}", flush=True)
     started = time.time()
