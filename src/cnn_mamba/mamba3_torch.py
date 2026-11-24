@@ -8,16 +8,11 @@ SISO, without output RMSNorm or streaming caches.
 """
 
 import math
-import os
 from functools import lru_cache
 
 import torch
 from torch import nn
 from torch.nn import functional as F
-
-
-# Experiment switch (20261123-cpu-compile): "assoc" (default) or "sequential".
-_CPU_BLOCK_SCAN = os.environ.get("CNN_MAMBA_CPU_BLOCK_SCAN", "assoc")
 
 
 class RMSNorm(nn.Module):
@@ -99,30 +94,16 @@ def _scan_group(q, k, v, adt, dt, angles, q_bias, k_bias, skip, z,
     # matrix propagates U_j into every later block in one batched matmul.
     prefix = total.cumsum(-1)
     before = F.pad(prefix[..., :-1], (1, 0))
-    if v.device.type == "cpu" and _CPU_BLOCK_SCAN == "sequential":
-        # O(blocks) recurrence over block boundaries; only one state is live,
-        # so it stays cache resident (the associative scan copies all block
-        # states log2(blocks) times).
+    if v.device.type == "cpu":
+        # O(blocks) recurrence over block boundaries: only one state is live,
+        # so it stays cache resident. (A log-step associative scan, used here
+        # before, copied every block state log2(blocks) times.)
         alpha = total.exp()
         running, entering = state, []
         for index in range(blocks):
             entering.append(running)
             running = alpha[:, :, index, None, None] * running + block_states[:, :, index]
         incoming = torch.stack(entering, dim=2)
-    elif v.device.type == "cpu":
-        # Avoid very skinny GEMMs on CPU BLAS. A logarithmic associative
-        # scan computes the same block prefix with vector operations.
-        completed, alpha = block_states, total.exp()
-        offset = 1
-        while offset < blocks:
-            tail = (completed[:, :, offset:]
-                    + alpha[:, :, offset:, None, None] * completed[:, :, :-offset])
-            completed = torch.cat((completed[:, :, :offset], tail), dim=2)
-            alpha = torch.cat((alpha[:, :, :offset],
-                               alpha[:, :, offset:] * alpha[:, :, :-offset]), dim=2)
-            offset *= 2
-        incoming = F.pad(completed[:, :, :-1], (0, 0, 0, 0, 1, 0))
-        incoming = incoming + before.exp()[..., None, None] * state.unsqueeze(2)
     else:
         transition = (before.unsqueeze(-1) - prefix.unsqueeze(-2)).clamp(max=0).exp()
         if cuda_ops:
