@@ -41,12 +41,31 @@ def load_kernel(d_state, headdim):
     except (OSError, subprocess.CalledProcessError) as error:
         warnings.warn(f"CPU kernel unavailable, using PyTorch: {getattr(error, 'stderr', None) or error}")
         return None
+    kernel.depthwise_channels_last.restype = None
+    kernel.depthwise_channels_last.argtypes = [ctypes.c_int64] * 4 + [ctypes.c_void_p] * 4
     kernel.mamba3_work.restype = ctypes.c_int64
     kernel.mamba3_work.argtypes = [ctypes.c_int64] * 3
     kernel.mamba3_tile.restype = None
     kernel.mamba3_tile.argtypes = ([ctypes.c_int64] * 5 + [ctypes.c_void_p] * 7
                                    + [ctypes.c_float] + [ctypes.c_void_p] * 5 + [ctypes.c_int64])
     return kernel
+
+
+def depthwise(kernel, conv, x):
+    """conv(x.transpose(1, 2)).transpose(1, 2) for a depthwise, same-padded Conv1d; None if unsuitable."""
+    if type(conv) is not torch.nn.Conv1d:  # e.g. converted to oneDNN
+        return None
+    k, d = conv.kernel_size[0], conv.dilation[0]
+    if (conv.groups != x.shape[-1] or conv.bias is None
+            or conv.padding != (d * (k // 2),) or x.dtype != torch.float32
+            or torch.is_autocast_enabled("cpu")):
+        return None
+    x, out = x.contiguous(), torch.empty_like(x)
+    weight = conv.weight.reshape(x.shape[-1], k).t().contiguous()
+    for b in range(x.shape[0]):
+        kernel.depthwise_channels_last(x.shape[1], x.shape[2], k, d, x[b].data_ptr(), weight.data_ptr(),
+                                       conv.bias.data_ptr(), out[b].data_ptr())
+    return out
 
 
 class KernelState:

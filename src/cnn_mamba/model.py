@@ -70,17 +70,29 @@ class CNNBiMamba3Block(nn.Module):
         nn.init.zeros_(self.pointwise.bias)
 
     def forward(self, x):
-        y = self.cnn_norm(x).transpose(1, 2)
-        y = F.gelu(self.depthwise(y))
-        if x.device.type == "cpu" and not torch.is_grad_enabled() and type(self.pointwise) is nn.Conv1d:
-            y = F.linear(y.transpose(1, 2), self.pointwise.weight.squeeze(-1), self.pointwise.bias)
-        else:
-            y = self.pointwise(y).transpose(1, 2)
+        y = self._cnn(x)
         if not torch.is_grad_enabled() and not self.training:  # fresh tensors: add in place
             x = y.contiguous().add_(x)
             return self.mamba(self.mamba_norm(x)).add_(x)
         x = x + self.cnn_drop(y)
         return x + self.mamba_drop(self.mamba(self.mamba_norm(x)))
+
+    def _cnn(self, x):
+        """(batch, length, channels) -> same; avoids sequence transposes on CPU inference."""
+        y = self.cnn_norm(x)
+        fast = x.device.type == "cpu" and not torch.is_grad_enabled()
+        kernel = self.mamba.fw.cpu_kernel() if fast and self.mamba.backend == "torch" else None
+        rows = None
+        if kernel is not None:
+            from .mamba3_cpu import depthwise
+            rows = depthwise(kernel, self.depthwise, y)
+        if rows is None:
+            rows = self.depthwise(y.transpose(1, 2)).transpose(1, 2)
+        rows = F.gelu(rows)
+        if fast and type(self.pointwise) is nn.Conv1d:
+            weight = self.pointwise.weight.squeeze(-1).t()
+            return torch.matmul(rows, weight).add_(self.pointwise.bias)
+        return self.pointwise(rows.transpose(1, 2)).transpose(1, 2)
 
 
 class FrameCNNBranch(nn.Module):

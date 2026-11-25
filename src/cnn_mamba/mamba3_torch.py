@@ -309,7 +309,7 @@ class Mamba3Torch(nn.Module):
             target = out[:, low:low + owned]
             if type(self.out_proj) is nn.Linear and out.dtype == torch.float32 and not torch.is_autocast_enabled("cpu"):
                 for b in range(batch):
-                    torch.addmm(target[b], y[b], self.out_proj.weight.t(), beta=int(accumulate), out=target[b])
+                    target[b].addmm_(y[b], self.out_proj.weight.t(), beta=int(accumulate))
             else:
                 y = self.out_proj(y)
                 target.add_(y) if accumulate else target.copy_(y)

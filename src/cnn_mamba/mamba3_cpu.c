@@ -219,3 +219,21 @@ void mamba3_tile(int64_t L, int64_t next, int64_t W, int64_t H, int64_t A, const
     scale[h] = c;
   }
 }
+
+/* Depthwise 1-D convolution with zero padding on (length, channels) rows, w: kernel x channels.
+ * Avoids transposing the sequence for a channels-first convolution. */
+void depthwise_channels_last(int64_t L, int64_t C, int64_t K, int64_t dilation, const float *restrict x,
+                             const float *restrict w, const float *restrict bias, float *restrict out) {
+  const int64_t pad = dilation * (K / 2);
+  for (int64_t t = 0; t < L; ++t) {
+    float *restrict o = out + t * C;
+    memcpy(o, bias, sizeof(float) * C);
+    for (int64_t k = 0; k < K; ++k) {
+      const int64_t source = t - pad + k * dilation;
+      if (source < 0 || source >= L) continue;
+      const float *restrict a = x + source * C, *restrict b = w + k * C;
+#pragma GCC ivdep
+      for (int64_t c = 0; c < C; ++c) o[c] += a[c] * b[c];
+    }
+  }
+}
