@@ -356,6 +356,7 @@ def evaluate(
     splice_loss_weight=0.25, phase_aux_weight=0.0, cds_aux_weight=0.0,
     cds_boundary_radius=0, cds_far_loss_weight=0.1,
     joint_frame_aux_weight=0.0, joint_noncoding_weight=0.1,
+    *, amp_dtype=None,
 ):
     model.eval()
     curves = {name: BinnedPR() for name in ("donor", "acceptor", "start", "stop")}
@@ -370,7 +371,7 @@ def evaluate(
         sequence = batch[0].to(device, non_blocking=True)
         chess_splice = batch[5].to(device, non_blocking=True)
         chess_ss = batch[6].to(device, non_blocking=True)
-        with autocast("cuda", enabled=use_amp):
+        with autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             if (
                 phase_aux_weight > 0 or cds_aux_weight > 0
                 or joint_frame_aux_weight > 0
@@ -634,9 +635,21 @@ def main():
     parser.add_argument("--stride", type=int, default=5000)
     parser.add_argument("--amp", action="store_true")
     parser.add_argument(
+        "--amp-dtype", choices=("float16", "bfloat16"), default="float16",
+        help="Autocast dtype when --amp is enabled. Defaults to float16.",
+    )
+    parser.add_argument(
         "--gradient-checkpointing",
         action="store_true",
         help="Recompute CNN-Mamba blocks during backward to reduce activation memory.",
+    )
+    parser.add_argument(
+        "--concurrent-directions", action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Run the forward and reverse Mamba scans of each block on separate "
+            "CUDA streams (same results, faster on GPU)."
+        ),
     )
     parser.add_argument(
         "--record-gradient-norms", action="store_true",
@@ -775,6 +788,9 @@ def main():
         ROOT / f"checkpoints_hsap_eviann_pu_pilot_{args.mode}"
     )).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    amp_dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16}[args.amp_dtype]
+    if args.amp and amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        parser.error("BF16 autocast requires a CUDA device with BF16 support")
 
     logger = logging.getLogger("eviann_pu_pilot")
     logger.setLevel(logging.INFO)
@@ -903,6 +919,7 @@ def main():
         joint_frame_auxiliary=args.joint_frame_aux_weight > 0,
     ).to(device)
     model.gradient_checkpointing = args.gradient_checkpointing
+    model.set_concurrent_directions(args.concurrent_directions)
     initialize_like_original(model)
     backbone_prefixes = (
         "embedding.", "input_proj.", "layers.", "norms.", "final_norm.",
@@ -1027,7 +1044,13 @@ def main():
     frozen_parameter_count = sum(
         parameter.numel() for _, parameter in frozen_parameters
     )
-    scaler = GradScaler(enabled=args.amp)
+    use_scaler = args.amp and amp_dtype == torch.float16
+    scaler = GradScaler(enabled=use_scaler)
+    last_checkpoint = output_dir / "last_model.pt"
+    saved = (
+        load_weights_checkpoint(last_checkpoint)
+        if args.resume and last_checkpoint.exists() else None
+    )
     steps_per_epoch = math.ceil(len(train_loader) / args.grad_accum)
     scheduler_epochs = args.scheduler_epochs or args.epochs
     scheduler_steps = scheduler_epochs * steps_per_epoch
@@ -1038,12 +1061,10 @@ def main():
 
     history, best_score, optimizer_step, start_epoch = [], -1.0, 0, 1
     epochs_without_improvement = 0
-    last_checkpoint = output_dir / "last_model.pt"
-    if args.resume and last_checkpoint.exists():
-        saved = load_weights_checkpoint(last_checkpoint)
+    if saved is not None:
         model.load_state_dict(saved["model_state_dict"])
         optimizer.load_state_dict(saved["optimizer_state_dict"])
-        if args.amp and "scaler_state_dict" in saved:
+        if use_scaler and saved.get("scaler_state_dict"):
             scaler.load_state_dict(saved["scaler_state_dict"])
         if "data_generator_state" in saved:
             generator.set_state(saved["data_generator_state"])
@@ -1105,7 +1126,7 @@ def main():
                 for tensor in gradient_probe
             )
             probe_sequence = probe_batch[0]
-            with autocast("cuda", enabled=args.amp):
+            with autocast("cuda", dtype=amp_dtype, enabled=args.amp):
                 probe_outputs = model(
                     probe_sequence,
                     return_phase=args.phase_aux_weight > 0,
@@ -1251,7 +1272,7 @@ def main():
                         for name, values in epoch_gradient_norms.items()
                     )
                 )
-            with autocast("cuda", enabled=args.amp):
+            with autocast("cuda", dtype=amp_dtype, enabled=args.amp):
                 if (
                     args.phase_aux_weight > 0 or args.cds_aux_weight > 0
                     or args.joint_frame_aux_weight > 0
@@ -1338,13 +1359,13 @@ def main():
                 accumulated = 0
                 continue
             scaled = loss / args.grad_accum
-            (scaler.scale(scaled) if args.amp else scaled).backward()
+            (scaler.scale(scaled) if use_scaler else scaled).backward()
             accumulated += 1
             if accumulated == args.grad_accum:
-                if args.amp:
+                if use_scaler:
                     scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                if args.amp:
+                if use_scaler:
                     scaler.step(optimizer); scaler.update()
                 else:
                     optimizer.step()
@@ -1363,10 +1384,10 @@ def main():
                     f"loss={totals['loss']/batch_index:.5f} lr={lr:.2e}"
                 )
         if accumulated:
-            if args.amp:
+            if use_scaler:
                 scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            if args.amp:
+            if use_scaler:
                 scaler.step(optimizer); scaler.update()
             else:
                 optimizer.step()
@@ -1385,6 +1406,7 @@ def main():
                 args.cds_far_loss_weight,
                 args.joint_frame_aux_weight,
                 args.joint_noncoding_weight,
+                amp_dtype=amp_dtype,
             )
         mean_ap = None if metrics is None else sum(
             metrics[name]["AP"]
@@ -1540,6 +1562,7 @@ def main():
             args.cds_far_loss_weight,
             args.joint_frame_aux_weight,
             args.joint_noncoding_weight,
+            amp_dtype=amp_dtype,
         )
     result = {
         "mode": args.mode,
