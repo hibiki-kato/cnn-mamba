@@ -21,6 +21,7 @@ from .model import SpliceMamba
 from .training_runtime import add_training_runtime_arguments, configure_training_runtime, amp_dtype
 from .evidence_tracks import CHANNELS as EVIDENCE_CHANNELS, MODES as EVIDENCE_MODES
 from .evidence_tracks import configure as configure_evidence, pack_window, unpack_evidence
+from .window_storage import WindowStore
 from .common import (
     BinnedPR,
     format_metrics,
@@ -89,12 +90,8 @@ class PUDataset(Dataset):
         propensity_root=None, require_splice_weights=False,
     ):
         directories = directory if isinstance(directory, (list, tuple)) else [directory]
-        self.files = sorted(
-            str(Path(item) / name)
-            for item in directories
-            for name in os.listdir(item)
-            if name.endswith(".npz")
-        )
+        self._windows = WindowStore(directories)
+        self.files = self._windows.files
         self.require_phase = require_phase
         self.require_cds = require_cds
         self.require_cds_boundary = require_cds_boundary
@@ -114,7 +111,7 @@ class PUDataset(Dataset):
         return len(self.files)
 
     def __getitem__(self, index):
-        with np.load(self.files[index]) as data:
+        with self._windows.load(index) as data:
             keys = (
                 "sequence",
                 "labels",
