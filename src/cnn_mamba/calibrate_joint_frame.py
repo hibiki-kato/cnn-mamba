@@ -17,6 +17,7 @@ from torch.utils.data import DataLoader
 
 from .model import model_from_checkpoint
 from .inference import add_batch_arguments, add_device_argument, configure_batch_size, configure_threads, resolve_device
+from .evidence_tracks import configure as configure_evidence, unpack_evidence
 from .temperature_scaling import (
     CLASS_ORDER, calibration_metrics, fit_temperature, joint_frame_targets,
 )
@@ -32,10 +33,10 @@ def collect_sample(model, loader, device, center_left, center_right,
     started = time.time()
     with torch.inference_mode():
         for batch_index, batch in enumerate(loader, 1):
-            sequence = batch[0].to(device, non_blocking=True)
+            sequence, evidence = unpack_evidence(batch[0].to(device, non_blocking=True))
             with autocast(device.type, enabled=precision == 'bf16' or (amp and device.type == "cuda"),
                           dtype=torch.bfloat16 if precision == 'bf16' else torch.float16):
-                logits = model(sequence, return_joint_frame=True)[2]
+                logits = model(sequence, evidence=evidence, return_joint_frame=True)[2]
             targets, valid = joint_frame_targets(batch[9], batch[10], batch[12])
             logits = logits[:, center_left:center_right]
             targets = targets[:, center_left:center_right]
@@ -133,7 +134,20 @@ def main():
     parser.add_argument("--save-sample", action="store_true")
     parser.add_argument("--minimum-temperature", type=float, default=0.05)
     parser.add_argument("--maximum-temperature", type=float, default=100.0)
+    parser.add_argument(
+        "--evidence-root", type=Path,
+        help="Evidence tracks for a checkpoint trained with --evidence-root .",
+    )
+    parser.add_argument(
+        "--evidence-chromosomes", type=Path,
+        help="prepare_droso --chromosomes JSON for window names (default: Drosophila).",
+    )
+    parser.add_argument(
+        "--evidence-mode", choices=("full", "off", "rna", "protein"), default="full",
+    )
     args = parser.parse_args()
+    if args.evidence_root is not None:
+        configure_evidence(args.evidence_root, args.evidence_mode, args.evidence_chromosomes)
     device = resolve_device(args.device)
     configure_threads(args.threads, device)
     if args.samples_per_window < 1:

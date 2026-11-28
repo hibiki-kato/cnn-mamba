@@ -15,6 +15,7 @@ import torch
 from .model import model_from_checkpoint
 from .inference import add_batch_arguments, add_device_argument, configure_batch_size, configure_threads, resolve_device, inference_precision, completed_output, prepare_inference_model
 from .score_chromosome import SiteWriter, encode, keep_bounds
+from .evidence_tracks import configure as configure_evidence, scoring_evidence
 
 
 def main():
@@ -39,7 +40,16 @@ def main():
         "--vector-calibration-json", type=Path, default=None,
         help="JSON containing classwise vector_scale and vector_bias",
     )
+    parser.add_argument(
+        "--evidence-root", type=Path,
+        help="Evidence tracks for a checkpoint trained with --evidence-root (plus strand of --chrom).",
+    )
+    parser.add_argument(
+        "--evidence-mode", choices=("full", "off", "rna", "protein"), default="full",
+    )
     args = parser.parse_args()
+    if args.evidence_root is not None:
+        configure_evidence(args.evidence_root, args.evidence_mode)
 
     class_order = ["non_CDS", "frame_0", "frame_1", "frame_2"]
     vector_scale = vector_bias = None
@@ -134,13 +144,16 @@ def main():
                     args.chrom, start, min(chrom_len, start + window)
                 ).upper()
                 encoded.append(encode(text + "N" * (window - len(text))))
+            evidence = scoring_evidence(args.chrom, batch_starts, window, device)
             # Identical all-N batches (assembly gaps) have identical outputs: compute once.
-            all_n = len(encoded) == args.batch_size and all((item == 4).all() for item in encoded)
+            # Not with evidence input, which can differ between such batches.
+            all_n = (evidence is None and len(encoded) == args.batch_size
+                     and all((item == 4).all() for item in encoded))
             if all_n and all_n_outputs is not None:
                 outputs = all_n_outputs
             else:
                 sequence = torch.from_numpy(np.stack(encoded)).long().to(device)
-                outputs = model(sequence, return_joint_frame=True)
+                outputs = model(sequence, return_joint_frame=True, evidence=evidence)
                 if all_n:
                     all_n_outputs = outputs
             if writer is not None:

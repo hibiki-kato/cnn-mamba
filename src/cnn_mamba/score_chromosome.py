@@ -17,6 +17,7 @@ import torch
 
 from .model import model_from_checkpoint
 from .inference import add_batch_arguments, add_device_argument, configure_batch_size, configure_threads, resolve_device, inference_precision, completed_output, prepare_inference_model
+from .evidence_tracks import configure as configure_evidence, scoring_evidence
 
 ENCODE = np.full(256, 4, dtype=np.uint8)
 for _base, _value in (("A", 0), ("C", 1), ("G", 2), ("T", 3)):
@@ -156,7 +157,16 @@ def main() -> None:
     parser.add_argument("--display-chrom", default="chrX")
     add_batch_arguments(parser)
     add_device_argument(parser)
+    parser.add_argument(
+        "--evidence-root", type=Path,
+        help="Evidence tracks for a checkpoint trained with --evidence-root (plus strand of --chrom).",
+    )
+    parser.add_argument(
+        "--evidence-mode", choices=("full", "off", "rna", "protein"), default="full",
+    )
     args = parser.parse_args()
+    if args.evidence_root is not None:
+        configure_evidence(args.evidence_root, args.evidence_mode)
     if completed_output(args.output_dir, args.precision, args.compile_scan):
         print(f"already complete: {args.output_dir}", flush=True)
         return
@@ -184,7 +194,8 @@ def main() -> None:
         encoded = np.stack(encoded)
         tensor = torch.from_numpy(encoded).long().to(device)
         with torch.inference_mode(), inference_precision(args.precision, device):
-            splice, start_stop = model(tensor)
+            splice, start_stop = model(tensor, evidence=scoring_evidence(
+                args.chrom, batch_starts, window, device))
             splice, start_stop = splice.float().softmax(-1).cpu().numpy(), start_stop.float().softmax(-1).cpu().numpy()
         for local_index, (start, sequence) in enumerate(zip(batch_starts, encoded)):
             index = batch_start + local_index
