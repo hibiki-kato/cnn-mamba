@@ -84,6 +84,7 @@ class TrainingRuntimeTests(unittest.TestCase):
     def test_training_cli_bf16_auto_and_resume_with_empty_scaler_state(self):
         from cnn_mamba import train
         from cnn_mamba.model import SpliceMamba
+        from window_test_helpers import pack_windows
         if torch.version.hip is not None or not torch.cuda.is_bf16_supported():
             self.skipTest('native BF16 CUDA training required')
         def small_model(**kwargs):
@@ -104,6 +105,7 @@ class TrainingRuntimeTests(unittest.TestCase):
                                   reference_phase_labels=np.zeros(128), reference_phase_mask=np.ones(128),
                                   cds_labels=rng.integers(0, 2, 128), reference_cds_labels=np.zeros(128))
                     np.savez(data/split/f'{index}.npz', **arrays)
+                pack_windows(data/split, data/f'{split}.h5')
             argv = ['train', '--data-root', str(data), '--output-dir', str(output),
                     '--mode', 'baseline', '--all-splits-as-train', '--epochs', '1',
                     '--window-size', '128', '--stride', '64', '--workers', '0',
