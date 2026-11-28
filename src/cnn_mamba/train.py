@@ -53,7 +53,7 @@ class PUDataset(Dataset):
         self, directory, require_phase=False, require_cds=False,
         require_cds_boundary=False, require_start_stop_weights=False,
         start_stop_weight_root=None,
-        propensity_root=None,
+        propensity_root=None, require_splice_weights=False,
     ):
         directories = directory if isinstance(directory, (list, tuple)) else [directory]
         self.files = sorted(
@@ -65,6 +65,7 @@ class PUDataset(Dataset):
         self.require_phase = require_phase
         self.require_cds = require_cds
         self.require_cds_boundary = require_cds_boundary
+        self.require_splice_weights = require_splice_weights
         self.require_start_stop_weights = require_start_stop_weights
         self.start_stop_weight_root = (
             None if start_stop_weight_root is None
@@ -156,6 +157,11 @@ class PUDataset(Dataset):
                     arrays.append(
                         torch.from_numpy(data[key].astype(np.int64, copy=False))
                     )
+            if self.require_splice_weights:
+                value = data['splice_weights']
+                if value.shape != sequence.shape:
+                    raise ValueError(f'Wrong splice_weights shape in {self.files[index]}')
+                arrays.append(torch.from_numpy(value.astype(np.float32, copy=False)))
             if self.require_start_stop_weights:
                 key = "start_stop_weights"
                 if key in data:
@@ -209,6 +215,13 @@ class PUDataset(Dataset):
                             value.astype(np.int64, copy=False)
                         ))
             return tuple(arrays)
+
+
+def batch_splice_weights(batch, args):
+    if not args.use_splice_weights:
+        return None
+    trailing = int(args.use_start_stop_weights) + 2 * (args.candidate_propensity_root is not None)
+    return batch[-1 - trailing]
 
 
 def candidate_loss(
@@ -595,6 +608,14 @@ def main():
         help="Model width; checkpoints record it, so scorers rebuild the same width.",
     )
     parser.add_argument(
+        "--use-splice-weights", action="store_true",
+        help=(
+            "Read a per-base splice_weights array (same shape as the sequence) "
+            "from each training window and use it as the splice candidate weight, "
+            "e.g. lower weights for evidence-only positives. Training only."
+        ),
+    )
+    parser.add_argument(
         "--start-stop-loss-weight", type=float, default=1.0,
         help="Weight of the start/stop candidate loss (the splice weight is --splice-loss-weight).",
     )
@@ -827,6 +848,7 @@ def main():
             require_phase=require_phase,
             require_cds=require_cds,
             require_cds_boundary=args.cds_boundary_radius > 0,
+            require_splice_weights=args.use_splice_weights,
             require_start_stop_weights=args.use_start_stop_weights,
             start_stop_weight_root=args.start_stop_weight_root,
             propensity_root=args.candidate_propensity_root,
@@ -838,6 +860,7 @@ def main():
             require_phase=require_phase,
             require_cds=require_cds,
             require_cds_boundary=args.cds_boundary_radius > 0,
+            require_splice_weights=args.use_splice_weights,
             require_start_stop_weights=args.use_start_stop_weights,
             start_stop_weight_root=args.start_stop_weight_root,
             propensity_root=args.candidate_propensity_root,
@@ -853,6 +876,7 @@ def main():
             args.data_root / "train", require_phase=require_phase,
             require_cds=require_cds,
             require_cds_boundary=args.cds_boundary_radius > 0,
+            require_splice_weights=args.use_splice_weights,
             require_start_stop_weights=args.use_start_stop_weights,
             start_stop_weight_root=args.start_stop_weight_root,
             propensity_root=args.candidate_propensity_root,
@@ -892,6 +916,7 @@ def main():
             require_phase=require_phase,
             require_cds=require_cds,
             require_cds_boundary=args.cds_boundary_radius > 0,
+            require_splice_weights=args.use_splice_weights,
             require_start_stop_weights=args.use_start_stop_weights,
             start_stop_weight_root=args.start_stop_weight_root,
             propensity_root=args.candidate_propensity_root,
@@ -1187,6 +1212,7 @@ def main():
                     args.candidate_negative_weight,
                     probe_batch[-2] if args.candidate_propensity_root else None,
                     args.candidate_propensity_negative_weight,
+                    batch_splice_weights(probe_batch, args),
                 )
                 probe_ss_loss = candidate_loss(
                     probe_ss, probe_batch[2], probe_sequence, "start_stop",
@@ -1264,6 +1290,9 @@ def main():
                 ss_propensity = batch[-1].to(device, non_blocking=True)
             else:
                 splice_propensity = ss_propensity = None
+            splice_candidate_weights = batch_splice_weights(batch, args)
+            if splice_candidate_weights is not None:
+                splice_candidate_weights = splice_candidate_weights.to(device, non_blocking=True)
             ss_candidate_weights = (
                 batch[-3 if args.candidate_propensity_root is not None else -1].to(
                     device, non_blocking=True
@@ -1347,6 +1376,7 @@ def main():
                     args.candidate_negative_weight,
                     splice_propensity,
                     args.candidate_propensity_negative_weight,
+                    splice_candidate_weights,
                 )
                 ss_loss = candidate_loss(
                     ss_logits, ss_labels, sequence, "start_stop",
