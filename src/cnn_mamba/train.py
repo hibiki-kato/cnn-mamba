@@ -356,7 +356,7 @@ def evaluate(
     splice_loss_weight=0.25, phase_aux_weight=0.0, cds_aux_weight=0.0,
     cds_boundary_radius=0, cds_far_loss_weight=0.1,
     joint_frame_aux_weight=0.0, joint_noncoding_weight=0.1,
-    *, amp_dtype=None,
+    *, amp_dtype=None, start_stop_loss_weight=1.0,
 ):
     model.eval()
     curves = {name: BinnedPR() for name in ("donor", "acceptor", "start", "stop")}
@@ -444,7 +444,7 @@ def evaluate(
                 ss_logits, chess_ss, sequence, "start_stop"
             )
             loss = (
-                splice_loss_weight * splice_loss + ss_loss
+                splice_loss_weight * splice_loss + start_stop_loss_weight * ss_loss
                 + phase_aux_weight * phase_loss
                 + cds_aux_weight * cds_loss
                 + joint_frame_aux_weight * joint_frame_loss
@@ -590,6 +590,14 @@ def main():
     parser.add_argument(
         "--architecture", choices=("cnn_mamba", "mamba"), default="cnn_mamba"
     )
+    parser.add_argument(
+        "--d-model", type=int, default=192,
+        help="Model width; checkpoints record it, so scorers rebuild the same width.",
+    )
+    parser.add_argument(
+        "--start-stop-loss-weight", type=float, default=1.0,
+        help="Weight of the start/stop candidate loss (the splice weight is --splice-loss-weight).",
+    )
     parser.add_argument("--cnn-kernel-size", type=int, default=7)
     parser.add_argument(
         "--frame-dilation", type=int, default=0,
@@ -716,6 +724,10 @@ def main():
             "backbone initialization checkpoint not found: "
             f"{args.init_backbone_checkpoint}"
         )
+    if args.d_model <= 0:
+        parser.error("--d-model must be positive")
+    if args.start_stop_loss_weight < 0:
+        parser.error("--start-stop-loss-weight must be non-negative")
     if args.early_stopping_patience < 0:
         parser.error("--early-stopping-patience must be non-negative")
     if args.scheduler_epochs is not None and args.scheduler_epochs <= 0:
@@ -907,7 +919,7 @@ def main():
             )
 
     model = SpliceMamba(
-        d_model=192,
+        d_model=args.d_model,
         d_state=64,
         n_layers=8,
         dropout=0.1,
@@ -1187,7 +1199,7 @@ def main():
                 )
             component_losses = (
                 ("splice", probe_splice_loss, args.splice_loss_weight),
-                ("start_stop", probe_ss_loss, 1.0),
+                ("start_stop", probe_ss_loss, args.start_stop_loss_weight),
                 ("phase", probe_phase_loss, args.phase_aux_weight),
                 ("cds", probe_cds_loss, args.cds_aux_weight),
                 (
@@ -1345,7 +1357,8 @@ def main():
                     ss_candidate_weights,
                 )
                 loss = (
-                    args.splice_loss_weight * splice_loss + ss_loss
+                    args.splice_loss_weight * splice_loss
+                    + args.start_stop_loss_weight * ss_loss
                     + args.phase_aux_weight * phase_loss
                     + args.cds_aux_weight * cds_loss
                     + args.joint_frame_aux_weight * joint_frame_loss
@@ -1407,6 +1420,7 @@ def main():
                 args.joint_frame_aux_weight,
                 args.joint_noncoding_weight,
                 amp_dtype=amp_dtype,
+                start_stop_loss_weight=args.start_stop_loss_weight,
             )
         mean_ap = None if metrics is None else sum(
             metrics[name]["AP"]
@@ -1521,7 +1535,7 @@ def main():
                     else str(args.init_backbone_checkpoint.resolve())
                 ),
                 "initialization": initialization,
-                "d_model": 192, "d_state": 64, "n_layers": 8, "dropout": 0.1,
+                "d_model": args.d_model, "d_state": 64, "n_layers": 8, "dropout": 0.1,
                 "regime": "chrxtrain" if args.include_test_in_train else "heldout",
             },
         }
@@ -1563,6 +1577,7 @@ def main():
             args.joint_frame_aux_weight,
             args.joint_noncoding_weight,
             amp_dtype=amp_dtype,
+            start_stop_loss_weight=args.start_stop_loss_weight,
         )
     result = {
         "mode": args.mode,
