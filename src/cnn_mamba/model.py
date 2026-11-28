@@ -23,6 +23,16 @@ def _mamba3_class(backend):
     raise ValueError(f"unsupported Mamba3 backend: {backend}")
 
 
+_DIRECTION_STREAMS = {}
+
+
+def _direction_stream(device):
+    """One side stream per CUDA device, shared by every block."""
+    if device not in _DIRECTION_STREAMS:
+        _DIRECTION_STREAMS[device] = torch.cuda.Stream(device=device)
+    return _DIRECTION_STREAMS[device]
+
+
 class BiMamba3Block(nn.Module):
     def __init__(self, d_model: int, d_state: int, headdim: int, backend="torch"):
         super().__init__()
@@ -31,6 +41,10 @@ class BiMamba3Block(nn.Module):
         Mamba3 = _mamba3_class(backend)
         self.fw = Mamba3(d_model=d_model, d_state=d_state, headdim=headdim)
         self.bw = Mamba3(d_model=d_model, d_state=d_state, headdim=headdim)
+        # Issue the reverse scan on a second CUDA stream so both directions
+        # can occupy the GPU at once. Autograd replays each op's backward on
+        # the stream used in forward, so the backward overlaps as well.
+        self.concurrent_directions = False
 
     def forward(self, x):
         if self.fuse_directions:
@@ -41,7 +55,18 @@ class BiMamba3Block(nn.Module):
             if kernel is not None:
                 out = self.fw.forward_kernel(kernel, x, torch.empty_like(x))
                 return self.bw.forward_kernel(kernel, x, out, reverse=True, accumulate=True)
-        return self.fw(x) + self.bw(x.flip(1)).flip(1)
+        if not (self.concurrent_directions and x.is_cuda):
+            return self.fw(x) + self.bw(x.flip(1)).flip(1)
+        current = torch.cuda.current_stream(x.device)
+        side = _direction_stream(x.device)
+        side.wait_stream(current)
+        with torch.cuda.stream(side):
+            x.record_stream(side)
+            reverse = self.bw(x.flip(1)).flip(1)
+        forward = self.fw(x)
+        current.wait_stream(side)
+        reverse.record_stream(current)
+        return forward + reverse
 
 
 class CNNBiMamba3Block(nn.Module):
@@ -195,6 +220,13 @@ class SpliceMamba(nn.Module):
         for layer in self.modules():
             if isinstance(layer, BiMamba3Block):
                 layer.fuse_directions = True
+
+    def set_concurrent_directions(self, enabled=True):
+        """Run each BiMamba block's two scan directions on separate CUDA streams."""
+        for module in self.modules():
+            if isinstance(module, BiMamba3Block):
+                module.concurrent_directions = enabled
+        return self
 
     def encode(self, sequence):
         """Return shared per-base features before task-specific branches."""
