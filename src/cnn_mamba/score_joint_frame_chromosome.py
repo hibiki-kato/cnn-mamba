@@ -13,6 +13,7 @@ import pysam
 import torch
 
 from .model import model_from_checkpoint
+from .evidence_tracks import configure as configure_evidence, scoring_evidence
 from .score_chromosome import encode, keep_bounds
 
 
@@ -35,7 +36,16 @@ def main():
         "--vector-calibration-json", type=Path, default=None,
         help="JSON containing classwise vector_scale and vector_bias",
     )
+    parser.add_argument(
+        "--evidence-root", type=Path,
+        help="Evidence tracks for a checkpoint trained with --evidence-root (plus strand of --chrom).",
+    )
+    parser.add_argument(
+        "--evidence-mode", choices=("full", "off", "rna", "protein"), default="full",
+    )
     args = parser.parse_args()
+    if args.evidence_root is not None:
+        configure_evidence(args.evidence_root, args.evidence_mode)
 
     class_order = ["non_CDS", "frame_0", "frame_1", "frame_2"]
     vector_scale = vector_bias = None
@@ -124,7 +134,8 @@ def main():
                 ).upper()
                 encoded.append(encode(text + "N" * (window - len(text))))
             sequence = torch.from_numpy(np.stack(encoded)).long().to(device)
-            outputs = model(sequence, return_joint_frame=True)
+            outputs = model(sequence, return_joint_frame=True, evidence=scoring_evidence(
+                args.chrom, batch_starts, window, device))
             raw_logits = outputs[2].float()
             if vector_scale_tensor is not None:
                 calibrated_logits = (

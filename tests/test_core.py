@@ -277,6 +277,62 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(outputs[0].shape, (2, 101, 3))
         self.assertEqual(outputs[1].shape, (2, 101, 3))
 
+    def test_evidence_windows_follow_strand_aliases_and_mode(self):
+        import json
+        import os
+        from cnn_mamba import evidence_tracks as ev
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "meta.json").write_text(json.dumps({"channels": list(ev.PER_STRAND)}))
+            length = 12
+            plus = np.zeros((length, ev.K), dtype=np.uint8)
+            minus = np.zeros((length, ev.K), dtype=np.uint8)
+            plus[:, 0] = np.arange(length)          # rna_donor on +
+            minus[:, 4] = 100 + np.arange(length)   # prot_cds on -
+            np.save(root / "NC_1.1.plus.npy", plus)
+            np.save(root / "NC_1.1.minus.npy", minus)
+            chromosomes = root / "chromosomes.json"
+            chromosomes.write_text(json.dumps({"accessions": {"1": "NC_1.1"}}))
+            saved = {k: os.environ.get(k) for k in (
+                "CNN_MAMBA_EVIDENCE_ROOT", "CNN_MAMBA_EVIDENCE_MODE",
+                "CNN_MAMBA_EVIDENCE_CHROMOSOMES")}
+            try:
+                ev.configure(root, "full", chromosomes)
+                packed = ev.pack_window("w/1_plus_2.npz", torch.zeros(6, dtype=torch.long))
+                sequence, evidence = ev.unpack_evidence(packed.unsqueeze(0))
+                self.assertEqual(evidence.shape, (1, 6, ev.CHANNELS))
+                self.assertEqual(evidence[0, :, 0].tolist(), [2, 3, 4, 5, 6, 7])
+                self.assertEqual(evidence[0, :, ev.K + 4].tolist(), [102, 103, 104, 105, 106, 107])
+                # Minus windows are reverse complements: same-strand is the minus track, reversed.
+                window = ev.tracks().window("1", "-", 2, 6)
+                self.assertEqual(window[:, 4].tolist(), [107, 106, 105, 104, 103, 102])
+                self.assertEqual(window[:, ev.K].tolist(), [7, 6, 5, 4, 3, 2])
+                # Past the chromosome end is zero, presence flags stay on.
+                tail = ev.tracks().window("NC_1.1", "+", 10, 4)
+                self.assertEqual(tail[:, 0].tolist(), [10, 11, 0, 0])
+                self.assertTrue((tail[:, ev.RNA_PRESENT] == 255).all())
+                ev.configure(root, "rna", chromosomes)
+                self.assertFalse(ev.tracks().window("1", "-", 2, 6)[:, ev.GROUPS["protein"]].any())
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+                ev._TRACKS = None
+        model = SpliceMamba(d_model=16, d_state=8, n_layers=0, dropout=0.0,
+                            architecture="cnn_mamba", cnn_kernel_size=7,
+                            evidence_channels=ev.CHANNELS, evidence_dropout=0.3)
+        tokens = torch.randint(0, 5, (2, 50))
+        evidence = torch.randint(0, 256, (2, 50, ev.CHANNELS))
+        model.eval()
+        with_evidence = model(tokens, evidence=evidence)[0]
+        without = model(tokens)[0]
+        zeros = model(tokens, evidence=torch.zeros_like(evidence))[0]
+        self.assertEqual(with_evidence.shape, (2, 50, 3))
+        self.assertTrue(torch.equal(without, zeros))
+        self.assertFalse(torch.equal(with_evidence, without))
+
     def test_mlm_corruption_masks_only_acgt_and_uses_mask_token(self):
         sequence = torch.tensor([[0, 1, 2, 3, 4] * 200])
         generator = torch.Generator().manual_seed(7)

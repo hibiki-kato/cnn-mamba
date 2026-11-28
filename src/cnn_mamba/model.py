@@ -6,6 +6,8 @@ import torch.nn.functional as F
 from mamba_ssm import Mamba3
 from torch.utils.checkpoint import checkpoint
 
+from .evidence_tracks import drop_groups
+
 
 _DIRECTION_STREAMS = {}
 
@@ -108,13 +110,20 @@ class SpliceMamba(nn.Module):
                  architecture="cnn_mamba", cnn_kernel_size=7,
                  frame_dilation=0, phase_auxiliary=False,
                  cds_auxiliary=False, joint_frame_auxiliary=False,
-                 vocab_size=5):
+                 vocab_size=5, evidence_channels=0, evidence_dropout=0.0):
         super().__init__()
         if architecture not in {"mamba", "cnn_mamba"}:
             raise ValueError(f"unsupported architecture: {architecture}")
         self.architecture = architecture
         self.gradient_checkpointing = False
         self.embedding = nn.Embedding(vocab_size, d_model)
+        self.evidence_channels = evidence_channels
+        self.evidence_dropout = evidence_dropout
+        self.evidence_proj = (
+            nn.Sequential(nn.Linear(evidence_channels, d_model), nn.GELU(),
+                          nn.Linear(d_model, d_model))
+            if evidence_channels else None
+        )
         self.input_proj = nn.Sequential(
             nn.Linear(d_model, d_model), nn.GELU(), nn.Dropout(dropout)
         )
@@ -161,9 +170,17 @@ class SpliceMamba(nn.Module):
                 module.concurrent_directions = enabled
         return self
 
-    def encode(self, sequence):
+    def encode(self, sequence, evidence=None):
         """Return shared per-base features before task-specific branches."""
-        x = self.embed_drop(self.input_proj(self.embedding(sequence)))
+        x = self.embedding(sequence)
+        if self.evidence_proj is not None:
+            if evidence is None:
+                evidence = sequence.new_zeros(*sequence.shape, self.evidence_channels)
+            evidence = evidence.to(x.dtype) / 255.0
+            if self.training and self.evidence_dropout > 0:
+                evidence = drop_groups(evidence, self.evidence_dropout)
+            x = x + self.evidence_proj(evidence)
+        x = self.embed_drop(self.input_proj(x))
         if self.architecture == "mamba":
             for norm, layer, drop in zip(self.norms, self.layers, self.drops):
                 x = x + drop(layer(norm(x)))
@@ -179,9 +196,9 @@ class SpliceMamba(nn.Module):
 
     def forward(
         self, sequence, return_phase=False, return_cds=False,
-        return_joint_frame=False,
+        return_joint_frame=False, evidence=None,
     ):
-        x = self.encode(sequence)
+        x = self.encode(sequence, evidence)
         start_stop_features = self.frame_branch(x) if self.frame_branch is not None else x
         outputs = self.splice_head(x), self.start_stop_head(start_stop_features)
         if return_phase:
@@ -206,6 +223,8 @@ def model_from_checkpoint(saved, device=None):
     config = saved.get("config", {})
     state = saved["model_state_dict"]
     model = SpliceMamba(
+        evidence_channels=config.get("evidence_channels", 0),
+        evidence_dropout=config.get("evidence_dropout", 0.0),
         d_model=config.get("d_model", 192), d_state=config.get("d_state", 64),
         n_layers=config.get("n_layers", 8), dropout=config.get("dropout", 0.1),
         architecture=config.get("architecture", "cnn_mamba"),
