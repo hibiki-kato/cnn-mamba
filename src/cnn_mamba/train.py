@@ -582,7 +582,10 @@ def main():
         ),
     )
     parser.add_argument("--batch-size", type=int, default=4)
-    parser.add_argument("--grad-accum", type=int, default=2)
+    parser.add_argument(
+        "--grad-accum", type=int,
+        help="Microbatches per update. Defaults to 1 for new runs or the checkpoint setting on resume.",
+    )
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument(
@@ -1158,6 +1161,9 @@ def main():
         load_weights_checkpoint(last_checkpoint)
         if args.resume and last_checkpoint.exists() else None
     )
+    if args.grad_accum is None:
+        # Checkpoints without this setting predate the default of one.
+        args.grad_accum = 1 if saved is None else saved.get("config", {}).get("grad_accum", 2)
     steps_per_epoch = math.ceil(len(train_loader) / args.grad_accum)
     scheduler_epochs = args.scheduler_epochs or args.epochs
     scheduler_steps = scheduler_epochs * steps_per_epoch

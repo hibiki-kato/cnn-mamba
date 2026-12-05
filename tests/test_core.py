@@ -277,6 +277,30 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(outputs[0].shape, (2, 101, 3))
         self.assertEqual(outputs[1].shape, (2, 101, 3))
 
+    def test_concurrent_directions_flag_reaches_every_block(self):
+        model = SpliceMamba(d_model=16, d_state=8, n_layers=0, dropout=0.0)
+        self.assertIs(model.set_concurrent_directions(True), model)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "needs CUDA")
+    def test_concurrent_directions_match_single_stream(self):
+        torch.manual_seed(0)
+        model = SpliceMamba(d_model=64, d_state=16, n_layers=2, dropout=0.0).cuda()
+        sequence = torch.randint(0, 5, (2, 512), device="cuda")
+
+        def run(enabled):
+            model.zero_grad(set_to_none=True)
+            model.set_concurrent_directions(enabled)
+            outputs = model(sequence)
+            sum(output.float().square().mean() for output in outputs).backward()
+            grads = [p.grad.clone() for p in model.parameters() if p.grad is not None]
+            return [output.detach() for output in outputs], grads
+
+        reference_outputs, reference_grads = run(False)
+        outputs, grads = run(True)
+        self.assertTrue(all(model.layers[i].mamba.concurrent_directions for i in range(2)))
+        for a, b in zip(reference_outputs + reference_grads, outputs + grads):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+
     def test_mlm_corruption_masks_only_acgt_and_uses_mask_token(self):
         sequence = torch.tensor([[0, 1, 2, 3, 4] * 200])
         generator = torch.Generator().manual_seed(7)
