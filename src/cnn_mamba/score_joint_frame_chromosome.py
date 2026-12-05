@@ -14,7 +14,9 @@ import torch
 
 from .model import model_from_checkpoint
 from .evidence_tracks import configure as configure_evidence, scoring_evidence
-from .score_chromosome import encode, keep_bounds
+from .score_chromosome import (
+    SiteScoreWriter, add_precision_argument, check_complete_precision, encode, forward_precision, keep_bounds, site_metadata,
+)
 
 
 def main():
@@ -25,9 +27,17 @@ def main():
     parser.add_argument("--display-chrom", default="chrX")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--batch-size", type=int, default=8)
+    add_precision_argument(parser)
     parser.add_argument(
         "--save-logits", action="store_true",
         help="Save owned, uncalibrated four-state logits for future calibration",
+    )
+    parser.add_argument(
+        "--sites-output-dir", type=Path, default=None,
+        help=(
+            "Also write all canonical candidate site scores (the score_chromosome "
+            "output) from the same forward pass"
+        ),
     )
     temperature_group = parser.add_mutually_exclusive_group()
     temperature_group.add_argument("--temperature", type=float, default=None)
@@ -73,8 +83,18 @@ def main():
     if temperature <= 0:
         parser.error("temperature must be positive")
 
+    if (
+        args.sites_output_dir is not None
+        and args.sites_output_dir.resolve() == args.output_dir.resolve()
+    ):
+        parser.error("--sites-output-dir must differ from --output-dir")
     sentinel = args.output_dir / ".complete.json"
-    if sentinel.is_file():
+    joint_done = check_complete_precision(args.output_dir, args.precision)
+    sites_done = (
+        args.sites_output_dir is None
+        or check_complete_precision(args.sites_output_dir, args.precision)
+    )
+    if joint_done and sites_done:
         print(f"already complete: {args.output_dir}", flush=True)
         return
     if not torch.cuda.is_available():
@@ -112,6 +132,11 @@ def main():
             dtype=np.float32, shape=(chrom_len, 4),
         )
 
+    sites = (
+        None if args.sites_output_dir is None
+        else SiteScoreWriter(args.sites_output_dir, fasta, args.chrom, chrom_len)
+    )
+
     device = torch.device("cuda")
     model = model_from_checkpoint(checkpoint, device).eval()
     vector_scale_tensor = (
@@ -134,8 +159,9 @@ def main():
                 ).upper()
                 encoded.append(encode(text + "N" * (window - len(text))))
             sequence = torch.from_numpy(np.stack(encoded)).long().to(device)
-            outputs = model(sequence, return_joint_frame=True, evidence=scoring_evidence(
-                args.chrom, batch_starts, window, device))
+            with forward_precision(args.precision):
+                outputs = model(sequence, return_joint_frame=True, evidence=scoring_evidence(
+                    args.chrom, batch_starts, window, device))
             raw_logits = outputs[2].float()
             if vector_scale_tensor is not None:
                 calibrated_logits = (
@@ -145,6 +171,9 @@ def main():
                 calibrated_logits = raw_logits / temperature
             values = calibrated_logits.softmax(-1).cpu().numpy()
             raw_values = raw_logits.cpu().numpy() if saved_logits is not None else None
+            if sites is not None:
+                splice = outputs[0].float().softmax(-1).cpu().numpy()
+                start_stop = outputs[1].float().softmax(-1).cpu().numpy()
 
             for local_index, start in enumerate(batch_starts):
                 window_index = batch_start + local_index
@@ -161,6 +190,11 @@ def main():
                         f"non-contiguous ownership: expected {expected_position}, "
                         f"got {destination_start}"
                     )
+                if sites is not None:
+                    sites.add(
+                        start, encoded[local_index], splice[local_index],
+                        start_stop[local_index], left, right,
+                    )
                 local = values[local_index, left:valid_right]
                 probabilities[destination_start:destination_end] = local
                 argmax[destination_start:destination_end] = local.argmax(1)
@@ -174,6 +208,12 @@ def main():
                 print(f"processed={done:,}/{len(starts):,}", flush=True)
 
     fasta.close()
+    if sites is not None:
+        sites.finish(site_metadata(
+            checkpoint, args.checkpoint, args.fasta, args.display_chrom,
+            args.chrom, chrom_len, window, stride, started, args.precision,
+        ))
+        print(f"complete: {args.sites_output_dir}", flush=True)
     if expected_position != chrom_len:
         raise RuntimeError(f"incomplete coverage: {expected_position}/{chrom_len}")
     probabilities.flush()
@@ -182,6 +222,7 @@ def main():
         saved_logits.flush()
     metadata = {
         "schema": "joint_frame_probabilities_v1",
+        "precision": args.precision,
         "checkpoint": str(args.checkpoint.resolve()),
         "checkpoint_epoch": int(checkpoint["epoch"]),
         "fasta": str(args.fasta.resolve()),
