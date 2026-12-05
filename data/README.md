@@ -1,7 +1,13 @@
 # External data layout
 
-Large inputs are deliberately not tracked by Git. Put files at these logical
-paths (real files or symlinks are both accepted):
+Large inputs are deliberately not tracked by Git.
+
+For inputs inside the DNA workspace, use symlink targets relative to the link's
+parent directory. Do not embed machine-specific workspace or Dropbox absolute
+paths. Verify that every link resolves after creating or updating it. Confirm
+the actual location before changing links to external environments or storage.
+
+Put files at these logical paths (real files or symlinks are both accepted):
 
 ```
 data/raw/dmel_genome.fa
