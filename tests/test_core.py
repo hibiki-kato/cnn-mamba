@@ -485,6 +485,18 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(row["predicted_loci"], 90)
 
 
+    def test_completed_scores_reject_a_different_precision(self):
+        import json
+        from cnn_mamba.score_chromosome import check_complete_precision
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.assertFalse(check_complete_precision(out, "bf16"))
+            (out / ".complete.json").write_text("{}")
+            (out / "metadata.json").write_text(json.dumps({"schema": "x"}))
+            self.assertTrue(check_complete_precision(out, "fp32"))  # older outputs were FP32
+            with self.assertRaises(SystemExit):
+                check_complete_precision(out, "bf16")
+
     def test_site_score_writer_takes_each_candidate_from_its_owning_window(self):
         import pysam
 
