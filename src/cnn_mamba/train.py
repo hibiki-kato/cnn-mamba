@@ -17,6 +17,8 @@ from torch.amp import GradScaler, autocast
 from torch.utils.data import DataLoader, Dataset
 
 from .model import SpliceMamba
+from .evidence_tracks import CHANNELS as EVIDENCE_CHANNELS, MODES as EVIDENCE_MODES
+from .evidence_tracks import configure as configure_evidence, pack_window, unpack_evidence
 from .common import (
     BinnedPR,
     format_metrics,
@@ -243,6 +245,7 @@ class PUDataset(Dataset):
                         arrays.append(torch.from_numpy(
                             value.astype(np.int64, copy=False)
                         ))
+            arrays[0] = pack_window(self.files[index], arrays[0])
             return tuple(arrays)
 
 
@@ -410,7 +413,7 @@ def evaluate(
     }
     batches = 0
     for batch in loader:
-        sequence = batch[0].to(device, non_blocking=True)
+        sequence, evidence = unpack_evidence(batch[0].to(device, non_blocking=True))
         chess_splice = batch[5].to(device, non_blocking=True)
         chess_ss = batch[6].to(device, non_blocking=True)
         with autocast("cuda", dtype=amp_dtype, enabled=use_amp):
@@ -419,14 +422,14 @@ def evaluate(
                 or joint_frame_aux_weight > 0
             ):
                 outputs = model(
-                    sequence, return_phase=phase_aux_weight > 0,
+                    sequence, evidence=evidence, return_phase=phase_aux_weight > 0,
                     return_cds=cds_aux_weight > 0,
                     return_joint_frame=joint_frame_aux_weight > 0,
                 )
                 splice_logits, ss_logits = outputs[:2]
                 output_index = 2
             else:
-                splice_logits, ss_logits = model(sequence)
+                splice_logits, ss_logits = model(sequence, evidence=evidence)
                 outputs = None
                 output_index = 2
             if phase_aux_weight > 0:
@@ -678,6 +681,32 @@ def main():
         ),
     )
     parser.add_argument(
+        "--evidence-root", type=Path,
+        help=(
+            "Directory of per-base RNA/protein evidence tracks "
+            "(see cnn_mamba.evidence_tracks); adds them as input channels."
+        ),
+    )
+    parser.add_argument(
+        "--evidence-mode", choices=tuple(EVIDENCE_MODES), default="full",
+        help="Evidence groups kept at load time (off keeps the channels, all zero).",
+    )
+    parser.add_argument(
+        "--evidence-chromosomes", type=Path,
+        help=(
+            "prepare_droso --chromosomes JSON mapping window-name chromosomes to "
+            "track accessions (default: Drosophila names)."
+        ),
+    )
+    parser.add_argument(
+        "--evidence-channels", type=int, default=0,
+        help="Evidence input width; set automatically with --evidence-root.",
+    )
+    parser.add_argument(
+        "--evidence-dropout", type=float, default=0.0,
+        help="Per-window probability of zeroing each evidence group (RNA, protein) in training.",
+    )
+    parser.add_argument(
         "--start-stop-loss-weight", type=float, default=1.0,
         help="Weight of the start/stop candidate loss (the splice weight is --splice-loss-weight).",
     )
@@ -818,6 +847,15 @@ def main():
         parser.error("the plateau scheduler needs a held-out validation split")
     if args.stop_patience and args.all_splits_as_train:
         parser.error("--stop-patience needs a held-out validation split")
+    if args.evidence_root is not None:
+        if args.evidence_channels not in (0, EVIDENCE_CHANNELS):
+            parser.error(f"--evidence-root tracks have {EVIDENCE_CHANNELS} channels")
+        args.evidence_channels = EVIDENCE_CHANNELS
+        configure_evidence(args.evidence_root, args.evidence_mode, args.evidence_chromosomes)
+    elif args.evidence_channels and not os.environ.get("CNN_MAMBA_EVIDENCE_ROOT"):
+        parser.error("--evidence-channels needs --evidence-root")
+    if not 0 <= args.evidence_dropout < 1:
+        parser.error("--evidence-dropout must be in [0, 1)")
     if args.d_model <= 0:
         parser.error("--d-model must be positive")
     if args.start_stop_loss_weight < 0:
@@ -1027,6 +1065,8 @@ def main():
         phase_auxiliary=args.phase_aux_weight > 0,
         cds_auxiliary=args.cds_aux_weight > 0,
         joint_frame_auxiliary=args.joint_frame_aux_weight > 0,
+        evidence_channels=args.evidence_channels,
+        evidence_dropout=args.evidence_dropout,
     ).to(device)
     model.gradient_checkpointing = args.gradient_checkpointing
     model.set_concurrent_directions(args.concurrent_directions)
@@ -1256,10 +1296,10 @@ def main():
                 tensor.unsqueeze(0).to(device, non_blocking=True)
                 for tensor in gradient_probe
             )
-            probe_sequence = probe_batch[0]
+            probe_sequence, probe_evidence = unpack_evidence(probe_batch[0])
             with autocast("cuda", dtype=amp_dtype, enabled=args.amp):
                 probe_outputs = model(
-                    probe_sequence,
+                    probe_sequence, evidence=probe_evidence,
                     return_phase=args.phase_aux_weight > 0,
                     return_cds=args.cds_aux_weight > 0,
                     return_joint_frame=args.joint_frame_aux_weight > 0,
@@ -1379,6 +1419,7 @@ def main():
             sequence, splice_labels, ss_labels, splice_ignore, ss_ignore = (
                 tensor.to(device, non_blocking=True) for tensor in batch[:5]
             )
+            sequence, evidence = unpack_evidence(sequence)
             if args.candidate_propensity_root is not None:
                 splice_propensity = batch[-2].to(device, non_blocking=True)
                 ss_propensity = batch[-1].to(device, non_blocking=True)
@@ -1413,14 +1454,14 @@ def main():
                     or args.joint_frame_aux_weight > 0
                 ):
                     outputs = model(
-                        sequence, return_phase=args.phase_aux_weight > 0,
+                        sequence, evidence=evidence, return_phase=args.phase_aux_weight > 0,
                         return_cds=args.cds_aux_weight > 0,
                         return_joint_frame=args.joint_frame_aux_weight > 0,
                     )
                     splice_logits, ss_logits = outputs[:2]
                     output_index = 2
                 else:
-                    splice_logits, ss_logits = model(sequence)
+                    splice_logits, ss_logits = model(sequence, evidence=evidence)
                     outputs = None
                     output_index = 2
                 if args.phase_aux_weight > 0:
