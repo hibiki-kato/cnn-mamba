@@ -37,6 +37,35 @@ def load_weights_checkpoint(path):
         return torch.load(path, map_location="cpu", weights_only=True)
 
 
+def ap_or_loss_stop_decision(
+    history, patience, min_epochs=0, ap_delta=0.001, loss_delta=1e-5,
+):
+    """Stop once neither validation mean AP nor validation loss has improved.
+
+    An epoch improves AP if it exceeds the best AP so far by more than
+    ``ap_delta``, and improves loss if it is below the lowest loss so far by more
+    than ``loss_delta``. Training stops when the latest improvement of either is
+    ``patience`` or more epochs old and at least ``min_epochs`` epochs are done.
+    LR reductions do not reset the count. ``history`` rows need ``epoch``,
+    ``mean_AP`` and ``validation_loss``.
+    """
+    best_ap, best_loss = -math.inf, math.inf
+    last_ap = last_loss = 0
+    epoch = 0
+    for row in history:
+        epoch = int(row["epoch"])
+        if row["mean_AP"] > best_ap + ap_delta:
+            best_ap, last_ap = row["mean_AP"], epoch
+        if row["validation_loss"] < best_loss - loss_delta:
+            best_loss, last_loss = row["validation_loss"], epoch
+    stale = epoch - max(last_ap, last_loss)
+    return {
+        "stop": epoch >= min_epochs and stale >= patience,
+        "epoch": epoch, "stale_epochs": stale,
+        "last_ap_improvement": last_ap, "last_loss_improvement": last_loss,
+    }
+
+
 def cosine_learning_rate(step, base_lr, schedule_steps, warmup_steps):
     """Warm up, cosine-decay to 0.1x, then remain at that floor."""
     if step < warmup_steps:
@@ -53,7 +82,7 @@ class PUDataset(Dataset):
         self, directory, require_phase=False, require_cds=False,
         require_cds_boundary=False, require_start_stop_weights=False,
         start_stop_weight_root=None,
-        propensity_root=None,
+        propensity_root=None, require_splice_weights=False,
     ):
         directories = directory if isinstance(directory, (list, tuple)) else [directory]
         self.files = sorted(
@@ -65,6 +94,7 @@ class PUDataset(Dataset):
         self.require_phase = require_phase
         self.require_cds = require_cds
         self.require_cds_boundary = require_cds_boundary
+        self.require_splice_weights = require_splice_weights
         self.require_start_stop_weights = require_start_stop_weights
         self.start_stop_weight_root = (
             None if start_stop_weight_root is None
@@ -156,6 +186,11 @@ class PUDataset(Dataset):
                     arrays.append(
                         torch.from_numpy(data[key].astype(np.int64, copy=False))
                     )
+            if self.require_splice_weights:
+                value = data['splice_weights']
+                if value.shape != sequence.shape:
+                    raise ValueError(f'Wrong splice_weights shape in {self.files[index]}')
+                arrays.append(torch.from_numpy(value.astype(np.float32, copy=False)))
             if self.require_start_stop_weights:
                 key = "start_stop_weights"
                 if key in data:
@@ -209,6 +244,13 @@ class PUDataset(Dataset):
                             value.astype(np.int64, copy=False)
                         ))
             return tuple(arrays)
+
+
+def batch_splice_weights(batch, args):
+    if not args.use_splice_weights:
+        return None
+    trailing = int(args.use_start_stop_weights) + 2 * (args.candidate_propensity_root is not None)
+    return batch[-1 - trailing]
 
 
 def candidate_loss(
@@ -356,6 +398,7 @@ def evaluate(
     splice_loss_weight=0.25, phase_aux_weight=0.0, cds_aux_weight=0.0,
     cds_boundary_radius=0, cds_far_loss_weight=0.1,
     joint_frame_aux_weight=0.0, joint_noncoding_weight=0.1,
+    *, amp_dtype=None, start_stop_loss_weight=1.0,
 ):
     model.eval()
     curves = {name: BinnedPR() for name in ("donor", "acceptor", "start", "stop")}
@@ -370,7 +413,7 @@ def evaluate(
         sequence = batch[0].to(device, non_blocking=True)
         chess_splice = batch[5].to(device, non_blocking=True)
         chess_ss = batch[6].to(device, non_blocking=True)
-        with autocast("cuda", enabled=use_amp):
+        with autocast("cuda", dtype=amp_dtype, enabled=use_amp):
             if (
                 phase_aux_weight > 0 or cds_aux_weight > 0
                 or joint_frame_aux_weight > 0
@@ -443,7 +486,7 @@ def evaluate(
                 ss_logits, chess_ss, sequence, "start_stop"
             )
             loss = (
-                splice_loss_weight * splice_loss + ss_loss
+                splice_loss_weight * splice_loss + start_stop_loss_weight * ss_loss
                 + phase_aux_weight * phase_loss
                 + cds_aux_weight * cds_loss
                 + joint_frame_aux_weight * joint_frame_loss
@@ -501,6 +544,36 @@ def main():
     parser.add_argument("--mode", choices=("baseline", "ignore"), required=True)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument(
+        "--lr-scheduler", choices=("cosine", "plateau"), default="cosine",
+        help=(
+            "cosine: warm up, then decay over --scheduler-epochs. plateau: warm "
+            "up for --plateau-warmup-steps, then multiply the LR by "
+            "--plateau-factor after --plateau-patience epochs without a "
+            "validation mean-AP gain above 1e-4."
+        ),
+    )
+    parser.add_argument("--plateau-warmup-steps", type=int, default=200)
+    parser.add_argument("--plateau-patience", type=int, default=2)
+    parser.add_argument("--plateau-factor", type=float, default=0.5)
+    parser.add_argument("--plateau-min-lr", type=float, default=3e-6)
+    parser.add_argument(
+        "--stop-patience", type=int, default=0,
+        help=(
+            "Stop after this many epochs in which neither validation mean AP "
+            "rose by more than --stop-ap-delta nor validation loss fell by more "
+            "than --stop-loss-delta; LR reductions do not reset the count. 0 "
+            "disables it. With the plateau scheduler use --plateau-patience + 2 "
+            "(4 by default) so a stalled run trains at least one epoch after the "
+            "LR cut. Independent of --early-stopping-patience (AP only)."
+        ),
+    )
+    parser.add_argument(
+        "--stop-min-epochs", type=int, default=0,
+        help="Never stop by --stop-patience before this many epochs.",
+    )
+    parser.add_argument("--stop-ap-delta", type=float, default=0.001)
+    parser.add_argument("--stop-loss-delta", type=float, default=1e-5)
     parser.add_argument(
         "--scheduler-epochs", type=int,
         help=(
@@ -589,6 +662,22 @@ def main():
     parser.add_argument(
         "--architecture", choices=("cnn_mamba", "mamba"), default="cnn_mamba"
     )
+    parser.add_argument(
+        "--d-model", type=int, default=192,
+        help="Model width; checkpoints record it, so scorers rebuild the same width.",
+    )
+    parser.add_argument(
+        "--use-splice-weights", action="store_true",
+        help=(
+            "Read a per-base splice_weights array (same shape as the sequence) "
+            "from each training window and use it as the splice candidate weight, "
+            "e.g. lower weights for evidence-only positives. Training only."
+        ),
+    )
+    parser.add_argument(
+        "--start-stop-loss-weight", type=float, default=1.0,
+        help="Weight of the start/stop candidate loss (the splice weight is --splice-loss-weight).",
+    )
     parser.add_argument("--cnn-kernel-size", type=int, default=7)
     parser.add_argument(
         "--frame-dilation", type=int, default=0,
@@ -634,9 +723,21 @@ def main():
     parser.add_argument("--stride", type=int, default=5000)
     parser.add_argument("--amp", action="store_true")
     parser.add_argument(
+        "--amp-dtype", choices=("float16", "bfloat16"), default="float16",
+        help="Autocast dtype when --amp is enabled. Defaults to float16.",
+    )
+    parser.add_argument(
         "--gradient-checkpointing",
         action="store_true",
         help="Recompute CNN-Mamba blocks during backward to reduce activation memory.",
+    )
+    parser.add_argument(
+        "--concurrent-directions", action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Run the forward and reverse Mamba scans of each block on separate "
+            "CUDA streams (same results, faster on GPU)."
+        ),
     )
     parser.add_argument(
         "--record-gradient-norms", action="store_true",
@@ -703,6 +804,21 @@ def main():
             "backbone initialization checkpoint not found: "
             f"{args.init_backbone_checkpoint}"
         )
+    for name in ("plateau_warmup_steps", "plateau_patience", "stop_patience", "stop_min_epochs"):
+        if getattr(args, name) < 0:
+            parser.error(f"--{name.replace('_', '-')} must be non-negative")
+    if not 0 < args.plateau_factor < 1:
+        parser.error("--plateau-factor must be between 0 and 1")
+    if args.plateau_min_lr < 0 or args.stop_ap_delta < 0 or args.stop_loss_delta < 0:
+        parser.error("--plateau-min-lr and the stop deltas must be non-negative")
+    if args.lr_scheduler == "plateau" and args.all_splits_as_train:
+        parser.error("the plateau scheduler needs a held-out validation split")
+    if args.stop_patience and args.all_splits_as_train:
+        parser.error("--stop-patience needs a held-out validation split")
+    if args.d_model <= 0:
+        parser.error("--d-model must be positive")
+    if args.start_stop_loss_weight < 0:
+        parser.error("--start-stop-loss-weight must be non-negative")
     if args.early_stopping_patience < 0:
         parser.error("--early-stopping-patience must be non-negative")
     if args.scheduler_epochs is not None and args.scheduler_epochs <= 0:
@@ -775,6 +891,9 @@ def main():
         ROOT / f"checkpoints_hsap_eviann_pu_pilot_{args.mode}"
     )).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    amp_dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16}[args.amp_dtype]
+    if args.amp and amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        parser.error("BF16 autocast requires a CUDA device with BF16 support")
 
     logger = logging.getLogger("eviann_pu_pilot")
     logger.setLevel(logging.INFO)
@@ -799,6 +918,7 @@ def main():
             require_phase=require_phase,
             require_cds=require_cds,
             require_cds_boundary=args.cds_boundary_radius > 0,
+            require_splice_weights=args.use_splice_weights,
             require_start_stop_weights=args.use_start_stop_weights,
             start_stop_weight_root=args.start_stop_weight_root,
             propensity_root=args.candidate_propensity_root,
@@ -810,6 +930,7 @@ def main():
             require_phase=require_phase,
             require_cds=require_cds,
             require_cds_boundary=args.cds_boundary_radius > 0,
+            require_splice_weights=args.use_splice_weights,
             require_start_stop_weights=args.use_start_stop_weights,
             start_stop_weight_root=args.start_stop_weight_root,
             propensity_root=args.candidate_propensity_root,
@@ -825,6 +946,7 @@ def main():
             args.data_root / "train", require_phase=require_phase,
             require_cds=require_cds,
             require_cds_boundary=args.cds_boundary_radius > 0,
+            require_splice_weights=args.use_splice_weights,
             require_start_stop_weights=args.use_start_stop_weights,
             start_stop_weight_root=args.start_stop_weight_root,
             propensity_root=args.candidate_propensity_root,
@@ -864,6 +986,7 @@ def main():
             require_phase=require_phase,
             require_cds=require_cds,
             require_cds_boundary=args.cds_boundary_radius > 0,
+            require_splice_weights=args.use_splice_weights,
             require_start_stop_weights=args.use_start_stop_weights,
             start_stop_weight_root=args.start_stop_weight_root,
             propensity_root=args.candidate_propensity_root,
@@ -891,7 +1014,7 @@ def main():
             )
 
     model = SpliceMamba(
-        d_model=192,
+        d_model=args.d_model,
         d_state=64,
         n_layers=8,
         dropout=0.1,
@@ -903,6 +1026,7 @@ def main():
         joint_frame_auxiliary=args.joint_frame_aux_weight > 0,
     ).to(device)
     model.gradient_checkpointing = args.gradient_checkpointing
+    model.set_concurrent_directions(args.concurrent_directions)
     initialize_like_original(model)
     backbone_prefixes = (
         "embedding.", "input_proj.", "layers.", "norms.", "final_norm.",
@@ -1027,23 +1151,45 @@ def main():
     frozen_parameter_count = sum(
         parameter.numel() for _, parameter in frozen_parameters
     )
-    scaler = GradScaler(enabled=args.amp)
+    use_scaler = args.amp and amp_dtype == torch.float16
+    scaler = GradScaler(enabled=use_scaler)
+    last_checkpoint = output_dir / "last_model.pt"
+    saved = (
+        load_weights_checkpoint(last_checkpoint)
+        if args.resume and last_checkpoint.exists() else None
+    )
     steps_per_epoch = math.ceil(len(train_loader) / args.grad_accum)
     scheduler_epochs = args.scheduler_epochs or args.epochs
     scheduler_steps = scheduler_epochs * steps_per_epoch
     warmup = max(20, min(200, scheduler_steps // 10))
+    if args.lr_scheduler == 'plateau':
+        warmup = args.plateau_warmup_steps
+    plateau = (torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='max', factor=args.plateau_factor,
+        patience=args.plateau_patience, threshold=1e-4, threshold_mode='abs',
+        min_lr=[
+            args.plateau_min_lr * g.get('lr_multiplier', 1.0)
+            for g in optimizer.param_groups
+        ],
+    ) if args.lr_scheduler == 'plateau' else None)
+    plateau_base_lr = args.lr
 
     def scheduled_lr(step):
+        if plateau is not None:
+            return plateau_base_lr * min((step + 1) / max(warmup, 1), 1.0)
         return cosine_learning_rate(step, args.lr, scheduler_steps, warmup)
 
     history, best_score, optimizer_step, start_epoch = [], -1.0, 0, 1
     epochs_without_improvement = 0
-    last_checkpoint = output_dir / "last_model.pt"
-    if args.resume and last_checkpoint.exists():
-        saved = load_weights_checkpoint(last_checkpoint)
+    if saved is not None:
         model.load_state_dict(saved["model_state_dict"])
         optimizer.load_state_dict(saved["optimizer_state_dict"])
-        if args.amp and "scaler_state_dict" in saved:
+        if saved.get('config', {}).get('lr_scheduler', 'cosine') != args.lr_scheduler:
+            raise ValueError('cannot resume with a different LR scheduler')
+        if plateau is not None:
+            plateau.load_state_dict(saved['plateau_scheduler_state_dict'])
+            plateau_base_lr = saved['plateau_base_lr']
+        if use_scaler and saved.get("scaler_state_dict"):
             scaler.load_state_dict(saved["scaler_state_dict"])
         if "data_generator_state" in saved:
             generator.set_state(saved["data_generator_state"])
@@ -1105,7 +1251,7 @@ def main():
                 for tensor in gradient_probe
             )
             probe_sequence = probe_batch[0]
-            with autocast("cuda", enabled=args.amp):
+            with autocast("cuda", dtype=amp_dtype, enabled=args.amp):
                 probe_outputs = model(
                     probe_sequence,
                     return_phase=args.phase_aux_weight > 0,
@@ -1154,6 +1300,7 @@ def main():
                     args.candidate_negative_weight,
                     probe_batch[-2] if args.candidate_propensity_root else None,
                     args.candidate_propensity_negative_weight,
+                    batch_splice_weights(probe_batch, args),
                 )
                 probe_ss_loss = candidate_loss(
                     probe_ss, probe_batch[2], probe_sequence, "start_stop",
@@ -1166,7 +1313,7 @@ def main():
                 )
             component_losses = (
                 ("splice", probe_splice_loss, args.splice_loss_weight),
-                ("start_stop", probe_ss_loss, 1.0),
+                ("start_stop", probe_ss_loss, args.start_stop_loss_weight),
                 ("phase", probe_phase_loss, args.phase_aux_weight),
                 ("cds", probe_cds_loss, args.cds_aux_weight),
                 (
@@ -1231,6 +1378,9 @@ def main():
                 ss_propensity = batch[-1].to(device, non_blocking=True)
             else:
                 splice_propensity = ss_propensity = None
+            splice_candidate_weights = batch_splice_weights(batch, args)
+            if splice_candidate_weights is not None:
+                splice_candidate_weights = splice_candidate_weights.to(device, non_blocking=True)
             ss_candidate_weights = (
                 batch[-3 if args.candidate_propensity_root is not None else -1].to(
                     device, non_blocking=True
@@ -1251,7 +1401,7 @@ def main():
                         for name, values in epoch_gradient_norms.items()
                     )
                 )
-            with autocast("cuda", enabled=args.amp):
+            with autocast("cuda", dtype=amp_dtype, enabled=args.amp):
                 if (
                     args.phase_aux_weight > 0 or args.cds_aux_weight > 0
                     or args.joint_frame_aux_weight > 0
@@ -1314,6 +1464,7 @@ def main():
                     args.candidate_negative_weight,
                     splice_propensity,
                     args.candidate_propensity_negative_weight,
+                    splice_candidate_weights,
                 )
                 ss_loss = candidate_loss(
                     ss_logits, ss_labels, sequence, "start_stop",
@@ -1324,7 +1475,8 @@ def main():
                     ss_candidate_weights,
                 )
                 loss = (
-                    args.splice_loss_weight * splice_loss + ss_loss
+                    args.splice_loss_weight * splice_loss
+                    + args.start_stop_loss_weight * ss_loss
                     + args.phase_aux_weight * phase_loss
                     + args.cds_aux_weight * cds_loss
                     + args.joint_frame_aux_weight * joint_frame_loss
@@ -1338,13 +1490,13 @@ def main():
                 accumulated = 0
                 continue
             scaled = loss / args.grad_accum
-            (scaler.scale(scaled) if args.amp else scaled).backward()
+            (scaler.scale(scaled) if use_scaler else scaled).backward()
             accumulated += 1
             if accumulated == args.grad_accum:
-                if args.amp:
+                if use_scaler:
                     scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                if args.amp:
+                if use_scaler:
                     scaler.step(optimizer); scaler.update()
                 else:
                     optimizer.step()
@@ -1363,10 +1515,10 @@ def main():
                     f"loss={totals['loss']/batch_index:.5f} lr={lr:.2e}"
                 )
         if accumulated:
-            if args.amp:
+            if use_scaler:
                 scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            if args.amp:
+            if use_scaler:
                 scaler.step(optimizer); scaler.update()
             else:
                 optimizer.step()
@@ -1385,6 +1537,8 @@ def main():
                 args.cds_far_loss_weight,
                 args.joint_frame_aux_weight,
                 args.joint_noncoding_weight,
+                amp_dtype=amp_dtype,
+                start_stop_loss_weight=args.start_stop_loss_weight,
             )
         mean_ap = None if metrics is None else sum(
             metrics[name]["AP"]
@@ -1447,6 +1601,24 @@ def main():
                 epochs_without_improvement = 0
             else:
                 epochs_without_improvement += 1
+        if plateau is not None and metrics is not None and optimizer_step >= warmup:
+            before = [group['lr'] for group in optimizer.param_groups]
+            plateau.step(mean_ap)
+            after = [group['lr'] for group in optimizer.param_groups]
+            reduced = any(new < old for old, new in zip(before, after))
+            if reduced:
+                plateau_base_lr = max(
+                    args.plateau_min_lr, plateau_base_lr * args.plateau_factor
+                )
+            row['plateau_lr_reduced'] = reduced
+            row['next_base_learning_rate'] = plateau_base_lr
+            logger.info(f'plateau: reduced={reduced} next_base_lr={plateau_base_lr:.3g}')
+        if metrics is not None and args.stop_patience > 0:
+            row['ap_or_loss_stop'] = ap_or_loss_stop_decision(
+                history, args.stop_patience, args.stop_min_epochs,
+                args.stop_ap_delta, args.stop_loss_delta,
+            )
+            logger.info(f"AP-or-loss stop check: {row['ap_or_loss_stop']}")
         if metrics is None:
             logger.info(
                 f"Epoch {epoch}: train loss={row['train_loss']:.5f}; "
@@ -1478,6 +1650,8 @@ def main():
             "epoch": epoch,
             "model_state_dict": model.state_dict(),
             "optimizer_state_dict": optimizer.state_dict(),
+            "plateau_scheduler_state_dict": None if plateau is None else plateau.state_dict(),
+            "plateau_base_lr": plateau_base_lr,
             "scaler_state_dict": scaler.state_dict(),
             "data_generator_state": generator.get_state(),
             "optimizer_step": optimizer_step,
@@ -1499,7 +1673,7 @@ def main():
                     else str(args.init_backbone_checkpoint.resolve())
                 ),
                 "initialization": initialization,
-                "d_model": 192, "d_state": 64, "n_layers": 8, "dropout": 0.1,
+                "d_model": args.d_model, "d_state": 64, "n_layers": 8, "dropout": 0.1,
                 "regime": "chrxtrain" if args.include_test_in_train else "heldout",
             },
         }
@@ -1524,6 +1698,15 @@ def main():
                 f"best={best_score:.6f}"
             )
             break
+        if row.get('ap_or_loss_stop', {}).get('stop'):
+            early_stopped = True
+            stopped_epoch = epoch
+            logger.info(
+                f"Early stopping at epoch {epoch}: neither validation mean AP nor "
+                f"validation loss improved for {row['ap_or_loss_stop']['stale_epochs']} "
+                f"epochs; {row['ap_or_loss_stop']}"
+            )
+            break
 
     test_metrics = None
     test_losses = None
@@ -1540,6 +1723,8 @@ def main():
             args.cds_far_loss_weight,
             args.joint_frame_aux_weight,
             args.joint_noncoding_weight,
+            amp_dtype=amp_dtype,
+            start_stop_loss_weight=args.start_stop_loss_weight,
         )
     result = {
         "mode": args.mode,

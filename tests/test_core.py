@@ -23,8 +23,8 @@ from cnn_mamba.prepare_droso import (
 )
 from cnn_mamba.score_chromosome import keep_bounds
 from cnn_mamba.train import (
-    PUDataset, boundary_weighted_cds_loss, candidate_loss,
-    cosine_learning_rate, masked_phase_loss, group_balanced_joint_frame_loss,
+    PUDataset, ap_or_loss_stop_decision, boundary_weighted_cds_loss,
+    candidate_loss, cosine_learning_rate, masked_phase_loss, group_balanced_joint_frame_loss,
     shared_backbone_gradient_norm,
 )
 from cnn_mamba.temperature_scaling import (
@@ -120,6 +120,39 @@ class CoreTests(unittest.TestCase):
         self.assertAlmostEqual(cosine_learning_rate(0, base, 1000, 100), 3e-6)
         self.assertAlmostEqual(cosine_learning_rate(1000, base, 1000, 100), 3e-5)
         self.assertAlmostEqual(cosine_learning_rate(2000, base, 1000, 100), 3e-5)
+
+    def test_ap_or_loss_stop_waits_for_both_and_ignores_lr_cuts(self):
+        # A. thaliana EviAnn-label run (plateau LR cuts after epochs 7, 12, 17).
+        # The last AP gain > 0.001 is at 13 and the last loss gain at 9, so
+        # patience 4 stops at 17 although the LR was cut after epoch 12.
+        ap = [.8005, .8256, .8374, .8677, .8582, .8558, .8545, .8894, .8921,
+              .8861, .8890, .8915, .8973, .8982, .8982, .8958, .8928, .8930]
+        loss = [.0332, .0279, .0277, .0223, .0233, .0241, .0240, .0198, .0190,
+                .0207, .0210, .0200, .0197, .0202, .0205, .0219, .0216, .0235]
+        history = [
+            {"epoch": e, "mean_AP": a, "validation_loss": l}
+            for e, (a, l) in enumerate(zip(ap, loss), 1)
+        ]
+        stops = [
+            e for e in range(1, len(history) + 1)
+            if ap_or_loss_stop_decision(history[:e], patience=4)["stop"]
+        ]
+        self.assertEqual(stops[0], 17)
+        decision = ap_or_loss_stop_decision(history[:17], patience=4)
+        self.assertEqual(decision["last_ap_improvement"], 13)
+        self.assertEqual(decision["last_loss_improvement"], 9)
+        # Patience 3 stops before the first LR cut can help (epoch 7).
+        self.assertEqual(next(
+            e for e in range(1, 19)
+            if ap_or_loss_stop_decision(history[:e], patience=3)["stop"]
+        ), 7)
+        # A minimum epoch count only delays the stop.
+        self.assertFalse(ap_or_loss_stop_decision(
+            history[:7], patience=3, min_epochs=10)["stop"])
+        # Either metric improving keeps training going.
+        flat_ap = [{"epoch": e, "mean_AP": 0.5, "validation_loss": 1.0 - 0.01 * e}
+                   for e in range(1, 11)]
+        self.assertFalse(ap_or_loss_stop_decision(flat_ap, patience=2)["stop"])
 
     def test_human_phase_parser_normalizes_accession_and_chr_names(self):
         eviann = (
