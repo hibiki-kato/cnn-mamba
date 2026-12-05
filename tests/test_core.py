@@ -23,7 +23,7 @@ from cnn_mamba.prepare_droso import (
 )
 from cnn_mamba.score_chromosome import keep_bounds
 from cnn_mamba.train import (
-    PUDataset, accumulation_groups, ap_or_loss_stop_decision, boundary_weighted_cds_loss,
+    PUDataset, UNIT_SCALES, accumulation_groups, ap_or_loss_stop_decision, resolve_runtime_defaults, boundary_weighted_cds_loss,
     candidate_count, candidate_loss,
     cosine_learning_rate, masked_phase_loss, group_balanced_joint_frame_loss,
     shared_backbone_gradient_norm,
@@ -340,6 +340,25 @@ class CoreTests(unittest.TestCase):
         outputs = model(torch.randint(0, 5, (2, 101)))
         self.assertEqual(outputs[0].shape, (2, 101, 3))
         self.assertEqual(outputs[1].shape, (2, 101, 3))
+
+    def test_runtime_defaults_for_new_and_resumed_runs(self):
+        from argparse import Namespace
+        unset = dict(batch_size=None, grad_accum=None, amp=None, amp_dtype=None)
+        new = resolve_runtime_defaults(Namespace(**unset))
+        self.assertEqual(
+            (new.batch_size, new.grad_accum, new.amp, new.amp_dtype), (8, 1, True, "bfloat16")
+        )
+        old = resolve_runtime_defaults(Namespace(**unset), {"batch_size": 4, "amp": False})
+        self.assertEqual((old.batch_size, old.grad_accum, old.amp, old.amp_dtype), (4, 2, False, "float16"))
+        explicit = resolve_runtime_defaults(
+            Namespace(**{**unset, "batch_size": 16, "amp": False}), {"batch_size": 4, "amp": True}
+        )
+        self.assertEqual((explicit.batch_size, explicit.amp), (16, False))
+
+    def test_single_microbatch_scales_are_exactly_one(self):
+        counts = [{"splice": 7.0, "start_stop": 0.0, "coding": 3.0, "noncoding": 1e6}]
+        (_, scales), = accumulation_groups(iter([None]), 1, lambda _: counts[0])
+        self.assertEqual(scales, UNIT_SCALES)
 
     def test_concurrent_directions_flag_reaches_every_block(self):
         model = SpliceMamba(d_model=16, d_state=8, n_layers=0, dropout=0.0)

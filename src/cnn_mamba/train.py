@@ -347,6 +347,24 @@ def candidate_count(
     return weights[mask].sum().item()
 
 
+UNIT_SCALES = {"splice": 1.0, "start_stop": 1.0, "coding": 1.0, "noncoding": 1.0}
+
+# New runs use BF16 autocast and one 8-window microbatch per update. On an A6000
+# with the human 10 kb recipe this is about 1.5x faster than FP32 4 x 2.
+RUNTIME_DEFAULTS = {"batch_size": 8, "grad_accum": 1, "amp": True, "amp_dtype": "bfloat16"}
+# Settings of checkpoints written before these options were recorded.
+LEGACY_RUNTIME = {"batch_size": 4, "grad_accum": 2, "amp": False, "amp_dtype": "float16"}
+
+
+def resolve_runtime_defaults(args, saved_config=None):
+    """Fill unset batch/precision options: new-run defaults, or the checkpoint's on resume."""
+    for key, default in RUNTIME_DEFAULTS.items():
+        if getattr(args, key) is None:
+            value = default if saved_config is None else saved_config.get(key, LEGACY_RUNTIME[key])
+            setattr(args, key, value)
+    return args
+
+
 def accumulation_groups(loader, grad_accum, count_fn):
     """Yield ``(batch, scales)`` so micro-batches accumulate like one batch.
 
@@ -623,7 +641,10 @@ def main():
             "training maximum is longer, LR remains at 0.1x after this horizon."
         ),
     )
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument(
+        "--batch-size", type=int,
+        help="Windows per microbatch. Defaults to 8 for new runs or the checkpoint setting on resume.",
+    )
     parser.add_argument(
         "--grad-accum", type=int,
         help="Microbatches per update. Defaults to 1 for new runs or the checkpoint setting on resume.",
@@ -792,10 +813,13 @@ def main():
     )
     parser.add_argument("--window-size", type=int, default=10000)
     parser.add_argument("--stride", type=int, default=5000)
-    parser.add_argument("--amp", action="store_true")
     parser.add_argument(
-        "--amp-dtype", choices=("float16", "bfloat16"), default="float16",
-        help="Autocast dtype when --amp is enabled. Defaults to float16.",
+        "--amp", action=argparse.BooleanOptionalAction,
+        help="Autocast mixed precision. On by default for new runs; resume keeps the checkpoint setting.",
+    )
+    parser.add_argument(
+        "--amp-dtype", choices=("float16", "bfloat16"),
+        help="Autocast dtype. bfloat16 by default for new runs; resume keeps the checkpoint setting.",
     )
     parser.add_argument(
         "--gradient-checkpointing",
@@ -971,6 +995,12 @@ def main():
         ROOT / f"checkpoints_hsap_eviann_pu_pilot_{args.mode}"
     )).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    last_checkpoint = output_dir / "last_model.pt"
+    saved = (
+        load_weights_checkpoint(last_checkpoint)
+        if args.resume and last_checkpoint.exists() else None
+    )
+    resolve_runtime_defaults(args, None if saved is None else saved.get("config", {}))
     amp_dtype = {"float16": torch.float16, "bfloat16": torch.bfloat16}[args.amp_dtype]
     if args.amp and amp_dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         parser.error("BF16 autocast requires a CUDA device with BF16 support")
@@ -1235,14 +1265,6 @@ def main():
     )
     use_scaler = args.amp and amp_dtype == torch.float16
     scaler = GradScaler(enabled=use_scaler)
-    last_checkpoint = output_dir / "last_model.pt"
-    saved = (
-        load_weights_checkpoint(last_checkpoint)
-        if args.resume and last_checkpoint.exists() else None
-    )
-    if args.grad_accum is None:
-        # Checkpoints without this setting predate the default of one.
-        args.grad_accum = 1 if saved is None else saved.get("config", {}).get("grad_accum", 2)
     steps_per_epoch = math.ceil(len(train_loader) / args.grad_accum)
     scheduler_epochs = args.scheduler_epochs or args.epochs
     scheduler_steps = scheduler_epochs * steps_per_epoch
@@ -1481,9 +1503,14 @@ def main():
         accumulated = 0
         epoch_gradient_norms = None
         epoch_start = time.time()
-        for batch_index, (batch, scales) in enumerate(accumulation_groups(
-            train_loader, args.grad_accum, batch_counts
-        ), 1):
+        groups = (
+            ((batch, UNIT_SCALES) for batch in train_loader)
+            if args.grad_accum == 1
+            # Counting runs on the CPU every batch; with one microbatch each
+            # scale is exactly 1, so skip it.
+            else accumulation_groups(train_loader, args.grad_accum, batch_counts)
+        )
+        for batch_index, (batch, scales) in enumerate(groups, 1):
             sequence, splice_labels, ss_labels, splice_ignore, ss_ignore = (
                 tensor.to(device, non_blocking=True) for tensor in batch[:5]
             )
